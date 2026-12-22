@@ -3,6 +3,7 @@ package com.mymarz.platform;
 import com.mymarz.autoconfigure.MarzProperties;
 import com.mymarz.core.FieldBinding;
 import com.mymarz.core.MarzRegistry;
+import com.mymarz.core.Redaction;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -25,7 +26,7 @@ import java.util.concurrent.*;
 public class RegistrationHandler implements PlatformMessageHandler {
 
     private static final Logger log = LoggerFactory.getLogger(RegistrationHandler.class);
-    private static final String MASKED = "***";
+    private static final String MASKED = Redaction.MASK;
 
     private final MarzRegistry registry;
     private final PlatformAgent agent;
@@ -89,18 +90,19 @@ public class RegistrationHandler implements PlatformMessageHandler {
 
         // Collect all field bindings
         List<Map<String, Object>> fields = new ArrayList<>();
-        registry.getAllBindings().forEach((key, bindings) -> {
-            if (!bindings.isEmpty()) {
-                FieldBinding binding = bindings.get(0);
-                Map<String, Object> fieldInfo = new LinkedHashMap<>();
-                fieldInfo.put("key", key);
-                fieldInfo.put("type", binding.targetType().getSimpleName());
-                fieldInfo.put("currentValue", maskIfSensitive(binding.ref().get(), binding.sensitive()));
-                fieldInfo.put("sourceUri", binding.sourceUri());
-                fieldInfo.put("sensitive", binding.sensitive());
-                fieldInfo.put("bindingCount", bindings.size());
-                fields.add(fieldInfo);
-            }
+        registry.getSettingSnapshots().forEach((id, state) -> {
+            // Report the source as declared; the platform groups settings by it.
+            String declaredSource = registry.getBindings(id.key()).stream()
+                    .filter(b -> b.sourceId().equals(id.sourceId()))
+                    .map(FieldBinding::sourceUri).findFirst().orElse(id.sourceId());
+            Map<String, Object> fieldInfo = new LinkedHashMap<>();
+            fieldInfo.put("key", id.key());
+            fieldInfo.put("type", state.type());
+            fieldInfo.put("currentValue", maskIfSensitive(state.value(), state.sensitive()));
+            fieldInfo.put("sourceUri", Redaction.uri(declaredSource));
+            fieldInfo.put("sensitive", state.sensitive());
+            fieldInfo.put("bindingCount", state.bindingCount());
+            fields.add(fieldInfo);
         });
         payload.put("fields", fields);
         payload.put("fieldCount", fields.size());
@@ -162,7 +164,8 @@ public class RegistrationHandler implements PlatformMessageHandler {
         payload.put("instanceId", instanceId);
         payload.put("timestamp", Instant.now().toString());
 
-        // Current values — read from volatile fields via AtomicReference snapshot
+        // Current values by key. A key bound to several sources has no single value and
+        // is reported per source in REGISTER only.
         Map<String, Object> values = new LinkedHashMap<>();
         var snapshot = registry.getStateSnapshot();
         snapshot.forEach((key, state) -> {

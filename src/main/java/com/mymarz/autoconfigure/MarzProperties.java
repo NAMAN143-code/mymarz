@@ -11,12 +11,14 @@ import org.springframework.boot.context.properties.ConfigurationProperties;
  *   enabled: true
  *   safety-net-interval-ms: 60000
  *   default-source: file:///etc/myapp/config.yml
+ *   write-back-enabled: false
  *   platform:
  *     api-key: marz_sk_xxxxx
  *     endpoint: wss://api.mymarz.com/agent
  *     environment: production
  *     heartbeat-interval-ms: 30000
  *     reconnect-max-delay-ms: 60000
+ *     override-local-sources: false
  * </pre>
  *
  * @since 1.0.0
@@ -28,9 +30,9 @@ public class MarzProperties {
     private boolean enabled = true;
 
     /**
-     * Safety-net CRC32 check interval in milliseconds. WatchService is the primary
-     * event-driven mechanism; this periodic checksum runs as insurance for edge cases
-     * (NFS mounts, macOS kqueue delays). Default: 60000ms (60s). Minimum: 500ms.
+     * How often HTTP sources are polled, in milliseconds. Default: 60000ms (60s). Minimum:
+     * 500ms; the poll runs on whole seconds, at least 1s. File sources use a fixed backup
+     * check and ignore this setting: 60s when watching, 30s when watching is unavailable.
      */
     private long safetyNetIntervalMs = 60_000L;
 
@@ -40,6 +42,13 @@ public class MarzProperties {
      * before the platform agent connects.
      */
     private String defaultSource;
+
+    /**
+     * Whether MARZ may change local config files: add missing keys with their declared
+     * default at startup, and save values accepted from the platform. Sensitive settings are
+     * never written. Off by default, so config files are read-only inputs.
+     */
+    private boolean writeBackEnabled = false;
 
     /** Platform connection configuration. */
     private Platform platform = new Platform();
@@ -52,7 +61,7 @@ public class MarzProperties {
     /** @param enabled {@code false} to disable all MARZ processing */
     public void setEnabled(boolean enabled) { this.enabled = enabled; }
 
-    /** @return safety-net CRC32 check interval in milliseconds */
+    /** @return HTTP poll interval in milliseconds */
     public long getSafetyNetIntervalMs() { return safetyNetIntervalMs; }
 
     /**
@@ -68,6 +77,12 @@ public class MarzProperties {
 
     /** @param defaultSource fallback source URI for fields using platform://marz */
     public void setDefaultSource(String defaultSource) { this.defaultSource = defaultSource; }
+
+    /** @return whether MARZ may change local config files */
+    public boolean isWriteBackEnabled() { return writeBackEnabled; }
+
+    /** @param writeBackEnabled {@code true} to let MARZ change local config files */
+    public void setWriteBackEnabled(boolean writeBackEnabled) { this.writeBackEnabled = writeBackEnabled; }
 
     /** @return platform connection configuration */
     public Platform getPlatform() { return platform; }
@@ -115,6 +130,12 @@ public class MarzProperties {
          */
         private long reconnectMaxDelayMs = 60_000L;
 
+        /**
+         * Whether the platform may change fields bound to a file, classpath or HTTP source.
+         * Off by default: the platform changes only fields declared with a platform source.
+         */
+        private boolean overrideLocalSources = false;
+
         // ── Getters / Setters ───────────────────────────────────────
 
         /** @return platform API key, or {@code null} if not configured */
@@ -152,6 +173,14 @@ public class MarzProperties {
         /** @param reconnectMaxDelayMs maximum reconnect backoff delay */
         public void setReconnectMaxDelayMs(long reconnectMaxDelayMs) {
             this.reconnectMaxDelayMs = reconnectMaxDelayMs;
+        }
+
+        /** @return whether the platform may change fields bound to local sources */
+        public boolean isOverrideLocalSources() { return overrideLocalSources; }
+
+        /** @param overrideLocalSources {@code true} to let the platform change fields bound to local sources */
+        public void setOverrideLocalSources(boolean overrideLocalSources) {
+            this.overrideLocalSources = overrideLocalSources;
         }
     }
 }

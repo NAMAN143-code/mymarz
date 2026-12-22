@@ -1,5 +1,6 @@
 package com.mymarz.core;
 
+import com.mymarz.source.FileConfigSource;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -15,6 +16,10 @@ import java.util.concurrent.TimeUnit;
  * directory as the config file, registers a WatchService, writes to the
  * temp file, and waits up to 3 seconds for an event. If the event fires,
  * WatchService works on this filesystem.</p>
+ *
+ * <p>Kubernetes ConfigMap/Secret mounts and other read-only directories cannot hold a temp
+ * file. There the probe only registers the watch. Registration does not prove that events
+ * arrive, so the 60s safety-net poll of the watch mode remains the backup.</p>
  *
  * @since 1.0.0
  */
@@ -80,16 +85,21 @@ public class SourceStrategyResolver {
      *
      * <p>Creates a temp file in the same directory, registers a WatchService,
      * writes a byte to the temp file, and waits up to 3 seconds for an
-     * ENTRY_MODIFY event. Cleans up the temp file regardless of outcome.</p>
+     * ENTRY_MODIFY event. Cleans up the temp file regardless of outcome. In a projected
+     * volume or a read-only directory, only checks that the directory can be watched.</p>
      *
      * @param filePath the config file whose directory to probe
-     * @return true if WatchService fires events for this filesystem
+     * @return true if WatchService can be used for this directory
      */
     boolean probeWatchService(Path filePath) {
         Path dir = filePath.getParent();
         if (dir == null) {
             log.debug("Cannot probe WatchService: filePath has no parent directory: {}", filePath);
             return false;
+        }
+
+        if (FileConfigSource.isConfigMapMount(filePath) || (Files.isDirectory(dir) && !Files.isWritable(dir))) {
+            return canWatch(dir);
         }
 
         Path probeFile = null;
@@ -135,6 +145,17 @@ public class SourceStrategyResolver {
                     log.trace("Could not delete probe file: {}", probeFile);
                 }
             }
+        }
+    }
+
+    private static boolean canWatch(Path dir) {
+        try (WatchService watcher = FileSystems.getDefault().newWatchService()) {
+            dir.register(watcher, StandardWatchEventKinds.ENTRY_CREATE);
+            log.debug("WatchService probe: registered read-only directory {}", dir);
+            return true;
+        } catch (Exception e) {
+            log.debug("WatchService probe: cannot watch {}: {}", dir, e.getMessage());
+            return false;
         }
     }
 }

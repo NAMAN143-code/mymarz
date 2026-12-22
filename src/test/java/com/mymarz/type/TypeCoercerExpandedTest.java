@@ -175,7 +175,7 @@ class TypeCoercerExpandedTest {
         void intOverflow() {
             assertThatThrownBy(() -> coercer.coerce("9999999999", int.class))
                     .isInstanceOf(MarzTypeException.class)
-                    .hasMessageContaining("9999999999");
+                    .hasMessageContaining("int").hasMessageNotContaining("9999999999").hasNoCause();
         }
 
         @Test
@@ -246,7 +246,7 @@ class TypeCoercerExpandedTest {
     void classBasedErrorIncludesValue() {
         assertThatThrownBy(() -> coercer.coerce("abc", int.class))
                 .isInstanceOf(MarzTypeException.class)
-                .hasMessageContaining("abc")
+                .hasMessageNotContaining("abc").hasNoCause()
                 .hasMessageContaining("int");
     }
 

@@ -64,7 +64,7 @@ class BatchPoisoningTest {
         batch.put("feature.x", "true");
         batch.put("app.name", "hello");
 
-        Set<String> failed = registry.onSourceChange("src", batch);
+        Set<String> failed = registry.onSourceChange("file:///c.yml", batch);
 
         // Only the poison key failed; the other two applied.
         assertThat(failed).containsExactly("rate.limit");
@@ -85,10 +85,10 @@ class BatchPoisoningTest {
     void failedKey_retriesSuccessfully() throws Exception {
         bind("count", "rate.limit", "");
 
-        assertThat(registry.onSourceChange("src", Map.of("rate.limit", "abc"))).containsExactly("rate.limit");
+        assertThat(registry.onSourceChange("file:///c.yml", Map.of("rate.limit", "abc"))).containsExactly("rate.limit");
         assertThat(holder.count).isZero();
 
-        Set<String> failed = registry.onSourceChange("src", Map.of("rate.limit", "42"));
+        Set<String> failed = registry.onSourceChange("file:///c.yml", Map.of("rate.limit", "42"));
         assertThat(failed).isEmpty();
         assertThat(holder.count).isEqualTo(42);
     }
@@ -98,12 +98,12 @@ class BatchPoisoningTest {
     void removedKey_revertsToDefault() throws Exception {
         bind("count", "rate.limit", "100");
 
-        registry.onSourceChange("src", Map.of("rate.limit", "50"));
+        registry.onSourceChange("file:///c.yml", Map.of("rate.limit", "50"));
         assertThat(holder.count).isEqualTo(50);
 
         Map<String, String> removed = new HashMap<>();
         removed.put("rate.limit", null);
-        Set<String> failed = registry.onSourceChange("src", removed);
+        Set<String> failed = registry.onSourceChange("file:///c.yml", removed);
 
         assertThat(failed).isEmpty();
         assertThat(holder.count).isEqualTo(100); // reverted to declared default
@@ -114,12 +114,12 @@ class BatchPoisoningTest {
     void removedKey_noDefault_retainsLastValue() throws Exception {
         bind("flag", "feature.x", ""); // no defaultValue
 
-        registry.onSourceChange("src", Map.of("feature.x", "true"));
+        registry.onSourceChange("file:///c.yml", Map.of("feature.x", "true"));
         assertThat(holder.flag).isTrue();
 
         Map<String, String> removed = new HashMap<>();
         removed.put("feature.x", null);
-        Set<String> failed = registry.onSourceChange("src", removed);
+        Set<String> failed = registry.onSourceChange("file:///c.yml", removed);
 
         assertThat(failed).isEmpty();    // null is not a failure
         assertThat(holder.flag).isTrue(); // retained — no IllegalArgumentException writing null to boolean
@@ -131,7 +131,7 @@ class BatchPoisoningTest {
         bind("count", "rate.limit", "");
         bind("name", "app.name", "");
 
-        Set<String> failed = registry.onSourceChange("src", Map.of("rate.limit", "7", "app.name", "ok"));
+        Set<String> failed = registry.onSourceChange("file:///c.yml", Map.of("rate.limit", "7", "app.name", "ok"));
 
         assertThat(failed).isEmpty();
         assertThat(holder.count).isEqualTo(7);
@@ -146,7 +146,7 @@ class BatchPoisoningTest {
         bind("flag", "shared", "");   // boolean
         bind("count", "shared", "");  // int
 
-        Set<String> failed = registry.onSourceChange("src", Map.of("shared", "true"));
+        Set<String> failed = registry.onSourceChange("file:///c.yml", Map.of("shared", "true"));
 
         assertThat(failed).containsExactly("shared");
         assertThat(holder.flag).isTrue();   // good binding applied

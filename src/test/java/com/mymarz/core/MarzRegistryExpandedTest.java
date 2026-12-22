@@ -329,8 +329,8 @@ class MarzRegistryExpandedTest {
         AtomicReference<Object> ref = new AtomicReference<>(false);
         registry.register("flag", binding("flag", boolean.class, ref));
 
-        registry.onSourceChange("src", Map.of("flag", "true"));
-        registry.onSourceChange("src", Map.of("flag", "false"));
+        registry.onSourceChange("file:///c.yml", Map.of("flag", "true"));
+        registry.onSourceChange("file:///c.yml", Map.of("flag", "false"));
 
         verify(publisher, times(2)).publishEvent(any(MarzEvent.class));
     }
@@ -343,7 +343,7 @@ class MarzRegistryExpandedTest {
 
         Map<String, String> changes = new HashMap<>();
         changes.put("flag", "false"); // same as initial → no event
-        registry.onSourceChange("src", changes);
+        registry.onSourceChange("file:///c.yml", changes);
 
         verify(publisher, never()).publishEvent(any());
     }

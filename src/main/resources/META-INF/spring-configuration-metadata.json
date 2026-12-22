@@ -21,13 +21,19 @@
     {
       "name": "marz.safety-net-interval-ms",
       "type": "java.lang.Long",
-      "description": "Safety-net CRC32 check interval in milliseconds. WatchService is the primary event-driven mechanism; this runs as insurance. Minimum 500ms.",
+      "description": "How often HTTP sources are polled, in milliseconds. Minimum 500ms, rounded down to whole seconds, at least 1s. File sources use a fixed backup check and ignore this setting.",
       "defaultValue": 60000
     },
     {
       "name": "marz.default-source",
       "type": "java.lang.String",
       "description": "Default config source URI for fields using platform://marz source."
+    },
+    {
+      "name": "marz.write-back-enabled",
+      "type": "java.lang.Boolean",
+      "description": "Allow MARZ to change local config files: add missing keys with their declared default at startup and save values accepted from the platform. Sensitive settings are never written.",
+      "defaultValue": false
     },
     {
       "name": "marz.platform.api-key",
@@ -56,6 +62,12 @@
       "type": "java.lang.Long",
       "description": "Maximum reconnect backoff delay in milliseconds.",
       "defaultValue": 60000
+    },
+    {
+      "name": "marz.platform.override-local-sources",
+      "type": "java.lang.Boolean",
+      "description": "Allow the platform to change fields bound to a file, classpath or HTTP source.",
+      "defaultValue": false
     }
   ],
   "hints": []

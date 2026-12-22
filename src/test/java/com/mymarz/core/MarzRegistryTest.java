@@ -173,7 +173,7 @@ class MarzRegistryTest {
         AtomicReference<Object> ref = new AtomicReference<>(0);
         registry.register("rate.limit", binding("rate.limit", int.class, ref));
 
-        registry.onSourceChange("test", Map.of("rate.limit", "500"));
+        registry.onSourceChange("file:///config.yml", Map.of("rate.limit", "500"));
 
         assertThat(ref.get()).isEqualTo(500);
     }
@@ -183,7 +183,7 @@ class MarzRegistryTest {
         AtomicReference<Object> ref = new AtomicReference<>(0.0);
         registry.register("rate.multiplier", binding("rate.multiplier", double.class, ref));
 
-        registry.onSourceChange("test", Map.of("rate.multiplier", "3.14"));
+        registry.onSourceChange("file:///config.yml", Map.of("rate.multiplier", "3.14"));
 
         assertThat(ref.get()).isEqualTo(3.14);
     }
@@ -193,7 +193,7 @@ class MarzRegistryTest {
         AtomicReference<Object> ref = new AtomicReference<>("");
         registry.register("app.greeting", binding("app.greeting", String.class, ref));
 
-        registry.onSourceChange("test", Map.of("app.greeting", "Hello World"));
+        registry.onSourceChange("file:///config.yml", Map.of("app.greeting", "Hello World"));
 
         assertThat(ref.get()).isEqualTo("Hello World");
     }

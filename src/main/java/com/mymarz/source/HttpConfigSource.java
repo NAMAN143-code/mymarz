@@ -2,6 +2,7 @@ package com.mymarz.source;
 
 import com.mymarz.core.ConfigSource;
 import com.mymarz.core.MarzRegistry;
+import com.mymarz.core.Redaction;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -34,6 +35,8 @@ public class HttpConfigSource implements ConfigSource {
     static final Duration HTTP_TIMEOUT = Duration.ofSeconds(10);
 
     private final String uri;
+    /** The URI without credentials, for logs. */
+    private final String displayUri;
     private final URI endpoint;
     private final ConfigFormatParser parser;
     private final MarzRegistry registry;
@@ -51,6 +54,7 @@ public class HttpConfigSource implements ConfigSource {
     public HttpConfigSource(String uri, ConfigFormatParser parser,
                             MarzRegistry registry, long httpPollIntervalSeconds) {
         this.uri = uri;
+        this.displayUri = Redaction.uri(uri);
         this.parser = parser;
         this.registry = registry;
         this.httpPollIntervalSeconds = httpPollIntervalSeconds > 0 ? httpPollIntervalSeconds : DEFAULT_POLL_INTERVAL_SECONDS;
@@ -58,7 +62,7 @@ public class HttpConfigSource implements ConfigSource {
         this.httpClient = HttpClient.newBuilder().connectTimeout(HTTP_TIMEOUT).build();
         initialLoad();
         log.info("HttpConfigSource created: {} ({} keys, poll every {}s)",
-                uri, cachedState.size(), this.httpPollIntervalSeconds);
+                displayUri, cachedState.size(), this.httpPollIntervalSeconds);
     }
 
     @Override public String resolve(String key) { return cachedState.get(key); }
@@ -76,7 +80,7 @@ public class HttpConfigSource implements ConfigSource {
             return t;
         });
         scheduler.scheduleAtFixedRate(this::poll, httpPollIntervalSeconds, httpPollIntervalSeconds, TimeUnit.SECONDS);
-        log.info("HttpConfigSource started: polling {} every {}s", uri, httpPollIntervalSeconds);
+        log.info("HttpConfigSource started: polling {} every {}s", displayUri, httpPollIntervalSeconds);
     }
 
     @Override
@@ -91,7 +95,7 @@ public class HttpConfigSource implements ConfigSource {
                 Thread.currentThread().interrupt();
             }
         }
-        log.info("HttpConfigSource stopped: {}", uri);
+        log.info("HttpConfigSource stopped: {}", displayUri);
     }
 
     @Override
@@ -103,7 +107,7 @@ public class HttpConfigSource implements ConfigSource {
             if (System.currentTimeMillis() < nextRetryTime) {
                 return; // Still in backoff — skip this tick
             }
-            log.debug("Circuit breaker retry for {} (failure #{})", uri, consecutiveFailures);
+            log.debug("Circuit breaker retry for {} (failure #{})", displayUri, consecutiveFailures);
         }
 
         try {
@@ -116,40 +120,56 @@ public class HttpConfigSource implements ConfigSource {
             if (status == 304) { resetFailures(); return; }
 
             if (status == 200) {
-                response.headers().firstValue("ETag").ifPresent(etag -> lastEtag = etag);
-                Map<String, String> newState = parser.parse(response.body(), uri);
+                Map<String, String> newState = parseBody(response.body());
                 Map<String, String> previousState = cachedState;
                 Map<String, String> changedKeys = FileConfigSource.diff(previousState, newState);
+                Set<String> failed = Set.of();
                 if (!changedKeys.isEmpty()) {
-                    log.debug("HTTP poll detected {} changed key(s) from {}", changedKeys.size(), uri);
+                    log.debug("HTTP poll detected {} changed key(s) from {}", changedKeys.size(), displayUri);
                     // KAN-98: per-key isolation; retain failed keys for retry.
-                    Set<String> failed = registry.onSourceChange(sourceId(), changedKeys);
+                    failed = registry.onSourceChange(sourceId(), changedKeys);
                     cachedState = FileConfigSource.advanceCache(previousState, newState, failed);
-                    if (!failed.isEmpty()) {
-                        log.warn("HTTP source {}: {} key(s) failed to apply, will retry on next poll: {}",
-                                uri, failed.size(), failed);
-                        // Drop the ETag so the next tick does a full GET (not a 304) and
-                        // re-diffs the retained failed keys instead of stalling on them.
-                        lastEtag = null;
-                    }
+                }
+                if (failed.isEmpty()) {
+                    lastEtag = etagOf(response);
                 } else {
-                    cachedState = Map.copyOf(newState);
+                    log.warn("HTTP source {}: {} key(s) failed to apply, will retry on next poll: {}",
+                            displayUri, failed.size(), failed);
+                    // Without an ETag the next tick does a full GET (not a 304) and
+                    // re-diffs the retained failed keys instead of stalling on them.
+                    lastEtag = null;
                 }
                 resetFailures();
                 return;
             }
 
             recordFailure();
-            log.warn("HTTP {} from {} (failure #{}/{})", status, uri, consecutiveFailures, MAX_CONSECUTIVE_FAILURES);
+            log.warn("HTTP {} from {} (failure #{}/{})", status, displayUri, consecutiveFailures, MAX_CONSECUTIVE_FAILURES);
+        } catch (ConfigParseException e) {
+            // The settings and the ETag both stay at the last accepted response.
+            recordFailure();
+            log.warn("Response from {} was not accepted: {}. Keeping the last accepted settings (failure #{}/{})",
+                    displayUri, e.getMessage(), consecutiveFailures, MAX_CONSECUTIVE_FAILURES);
         } catch (IOException e) {
             recordFailure();
-            log.warn("HTTP error polling {}: {} (failure #{}/{})", uri, e.getMessage(), consecutiveFailures, MAX_CONSECUTIVE_FAILURES);
+            log.warn("HTTP error polling {}: {} (failure #{}/{})", displayUri, Redaction.cause(e), consecutiveFailures, MAX_CONSECUTIVE_FAILURES);
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
         } catch (Exception e) {
             recordFailure();
-            log.error("Unexpected error polling {}: {}", uri, e.getMessage(), e);
+            log.error("Unexpected error polling {}: {}", displayUri, Redaction.cause(e));
         }
+    }
+
+    private Map<String, String> parseBody(String body) {
+        if (body.isBlank() && !cachedState.isEmpty()) {
+            throw new ConfigParseException("the response is blank (to remove every setting, return {})");
+        }
+        return Map.copyOf(parser.parseStrict(body, uri));
+    }
+
+    private static String etagOf(HttpResponse<?> response) {
+        return response.headers().firstValue("ETag").orElse(null);
     }
 
     private void resetFailures() {
@@ -162,7 +182,7 @@ public class HttpConfigSource implements ConfigSource {
         if (consecutiveFailures >= MAX_CONSECUTIVE_FAILURES) {
             long backoff = calculateBackoff(consecutiveFailures);
             nextRetryTime = System.currentTimeMillis() + backoff;
-            log.debug("Circuit breaker: next retry for {} at +{}ms", uri, backoff);
+            log.debug("Circuit breaker: next retry for {} at +{}ms", displayUri, backoff);
         }
     }
 
@@ -181,11 +201,13 @@ public class HttpConfigSource implements ConfigSource {
                     HttpRequest.newBuilder().uri(endpoint).timeout(HTTP_TIMEOUT).GET().build(),
                     HttpResponse.BodyHandlers.ofString());
             if (response.statusCode() == 200) {
-                response.headers().firstValue("ETag").ifPresent(etag -> lastEtag = etag);
-                cachedState = Map.copyOf(parser.parse(response.body(), uri));
+                cachedState = parseBody(response.body());
+                lastEtag = etagOf(response);
             }
+        } catch (ConfigParseException e) {
+            log.warn("HttpConfigSource initial load of {} was not accepted: {}", displayUri, e.getMessage());
         } catch (Exception e) {
-            log.warn("HttpConfigSource initial load failed for {}: {}", uri, e.getMessage());
+            log.warn("HttpConfigSource initial load failed for {}: {}", displayUri, Redaction.cause(e));
         }
     }
 

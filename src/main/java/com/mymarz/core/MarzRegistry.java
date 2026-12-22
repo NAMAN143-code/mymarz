@@ -5,27 +5,31 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.context.ApplicationEventPublisher;
 
+import java.util.ArrayList;
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.function.Predicate;
 
 /**
  * Central registry for all {@code @Marz} field bindings.
  *
  * <p>Maintains a <strong>reverse index</strong>: config key to list of memory
  * locations ({@link FieldBinding}) bound to that key. When a source reports
- * a change, ONLY the bindings for the changed key are swapped. Everything
- * else is untouched.</p>
+ * a change, ONLY the bindings that belong to that source and key are swapped.
+ * Everything else is untouched.</p>
  *
  * <p>Thread-safety: {@link ConcurrentHashMap} for the index,
  * {@link CopyOnWriteArrayList} for binding lists (writes are rare — only
  * during Spring context startup; reads are frequent — every time a source
- * change is detected).</p>
+ * change is detected). Writes to one binding are serialized on its reference.</p>
  *
  * @since 1.0.0
  */
@@ -39,21 +43,18 @@ public class MarzRegistry {
     // Key:   config key (e.g., "feature.newCheckout.enabled")
     // Value: all FieldBindings that read from this key
     //
-    // When a key changes, we look up this map ONCE and get every memory
-    // location that needs updating. O(1) lookup, not O(n) scan.
+    // When a key changes, we look up this map ONCE and update the bindings
+    // that belong to the source reporting the change.
     // ═══════════════════════════════════════════════════════════════════
     private final Map<String, List<FieldBinding>> keyToBindings = new ConcurrentHashMap<>();
-
-    // Forward index: source URI -> list of keys (for health checks, heartbeat)
-    private final Map<String, List<String>> sourceToKeys = new ConcurrentHashMap<>();
 
     private final ApplicationEventPublisher eventPublisher;
     private final TypeCoercer typeCoercer;
 
-    // Keys currently in a failed state (un-coercible value). Used to dedupe
-    // repeated ERROR logs: a key logs ERROR on its first failure, then DEBUG
-    // while it keeps failing, and is cleared once it applies cleanly again.
-    private final Set<String> failingKeys = ConcurrentHashMap.newKeySet();
+    // Settings currently in a failed state. Used to dedupe repeated ERROR logs:
+    // a setting logs ERROR on its first failure, then DEBUG while it keeps
+    // failing, and is cleared once it applies cleanly again.
+    private final Set<SettingId> failingSettings = ConcurrentHashMap.newKeySet();
 
     public MarzRegistry(ApplicationEventPublisher eventPublisher, TypeCoercer typeCoercer) {
         this.eventPublisher = eventPublisher;
@@ -72,13 +73,13 @@ public class MarzRegistry {
      * @param binding the field binding (bean + AtomicReference + metadata)
      */
     public void register(String key, FieldBinding binding) {
-        keyToBindings
-                .computeIfAbsent(key, k -> new CopyOnWriteArrayList<>())
-                .add(binding);
-
-        sourceToKeys
-                .computeIfAbsent(binding.sourceUri(), s -> new CopyOnWriteArrayList<>())
-                .add(key);
+        // The add happens inside compute so that it cannot race with unregister()
+        // dropping a list that has just become empty.
+        keyToBindings.compute(key, (k, existing) -> {
+            List<FieldBinding> bindings = existing != null ? existing : new CopyOnWriteArrayList<>();
+            bindings.add(binding);
+            return bindings;
+        });
 
         if (binding.sensitive()) {
             log.info("Registered @Marz field: {}.{} key='{}' [SENSITIVE]",
@@ -96,138 +97,190 @@ public class MarzRegistry {
     /**
      * Process a set of changed keys from a config source.
      *
-     * <p>CRITICAL: This method receives ONLY the keys that changed, not the
-     * full state. It touches ONLY the AtomicReferences bound to those specific
-     * keys. All other bindings are completely untouched — not read, not checked,
-     * not iterated.</p>
+     * <p>Only the bindings <strong>owned by that source</strong> are touched. Two sources
+     * may contain the same key; a change in one never reaches fields bound to the other.
+     * The exception is {@code platform://marz}, which also reaches fields that were declared
+     * with a platform source but currently resolve through {@code marz.default-source}.</p>
      *
-     * <p><strong>Per-key / per-binding isolation (KAN-98):</strong> each binding is
-     * applied inside its own try/catch. An un-coercible value (e.g. {@code "abc"}
-     * for an {@code int} key) or a write failure affects only that key — every
-     * other key and binding in the batch is still applied. A failure publishes a
-     * {@linkplain MarzEvent#failure failure event} and an ERROR log (deduped), and
-     * the key is returned so the calling source can keep it pending and retry it on
-     * the next detection cycle instead of swallowing it permanently.</p>
+     * <p><strong>Per-key / per-binding isolation (KAN-98):</strong> a value that cannot be
+     * converted (e.g. {@code "abc"} for an {@code int} key) or written affects only that
+     * binding — every other key and binding in the batch is still applied. A failure publishes
+     * a {@linkplain MarzEvent#failure failure event} and an ERROR log (deduped), and the key is
+     * returned so the calling source can keep it pending and retry it on the next detection
+     * cycle instead of swallowing it permanently.</p>
      *
      * <p><strong>Removed-key semantics:</strong> a {@code null} value (key removed
      * from the source) reverts the field to its {@code @Marz(defaultValue)} when one
      * is declared; otherwise the field retains its current value. A {@code null} is
      * never written to a primitive field.</p>
      *
-     * @param sourceId    identifier for the source that detected the change (for logging/audit)
+     * @param sourceId    identifier for the source that detected the change; any spelling
+     *                    accepted by {@link SourceIds#canonical}
      * @param changedKeys map of key to new raw string value (only the keys that changed;
      *                    a {@code null} value means the key was removed from the source)
      * @return the subset of {@code changedKeys} that failed to apply to at least one
      *         binding (empty when everything applied cleanly)
      */
     public Set<String> onSourceChange(String sourceId, Map<String, String> changedKeys) {
-        Set<String> failedKeys = new HashSet<>();
+        return new HashSet<>(dispatch(sourceId, changedKeys, ownedBy(sourceId)).keySet());
+    }
 
-        for (var entry : changedKeys.entrySet()) {
-            String key = entry.getKey();
-            String newRawValue = entry.getValue();
+    /**
+     * Apply changes sent by the MARZ Platform.
+     *
+     * @param changes              map of key to new raw value
+     * @param overrideLocalSources whether the operator has authorized the platform to change
+     *                             fields bound to a file, classpath or HTTP source
+     * @return the keys that failed, with the reason; empty when everything applied
+     */
+    public Map<String, ApplyFailure> onPlatformChange(Map<String, String> changes, boolean overrideLocalSources) {
+        return dispatch(SourceIds.PLATFORM, changes, platformMayChange(overrideLocalSources));
+    }
 
-            // Reverse index lookup — O(1)
-            List<FieldBinding> bindings = keyToBindings.get(key);
-            if (bindings == null) {
-                // Key exists in config but no @Marz field uses it. Normal. Skip.
-                continue;
-            }
+    /**
+     * @return the bindings of {@code key} that {@link #onPlatformChange} would change
+     */
+    public List<FieldBinding> getPlatformTargets(String key, boolean overrideLocalSources) {
+        return getBindings(key).stream().filter(platformMayChange(overrideLocalSources)).toList();
+    }
 
-            // Swap ONLY the bindings for THIS key — each isolated so one poison
-            // value cannot drop the rest of the batch.
-            boolean keyFailed = false;
-            for (FieldBinding binding : bindings) {
+    private static Predicate<FieldBinding> platformMayChange(boolean overrideLocalSources) {
+        return b -> overrideLocalSources || b.declaredOnPlatform();
+    }
+
+    private static Predicate<FieldBinding> ownedBy(String sourceId) {
+        String id = SourceIds.canonical(sourceId);
+        boolean platform = SourceIds.isPlatform(id);
+        return b -> b.sourceId().equals(id) || (platform && b.declaredOnPlatform());
+    }
+
+    private Map<String, ApplyFailure> dispatch(String sourceId, Map<String, String> changedKeys,
+                                               Predicate<FieldBinding> recipients) {
+        Map<String, ApplyFailure> failures = new LinkedHashMap<>();
+
+        changedKeys.forEach((key, newRawValue) -> {
+            // Reverse index lookup — O(1). A key without bindings is normal: not every
+            // key in a document is used by a @Marz field.
+            List<FieldBinding> all = getBindings(key);
+            Set<SettingId> applied = new HashSet<>();
+            Set<SettingId> failed = new HashSet<>();
+            for (FieldBinding binding : all) {
+                if (!recipients.test(binding)) continue;
+
+                // A value is as sensitive as the most careful field that reads it.
+                boolean sensitive = isSensitive(all, binding.sourceId());
+                SettingId setting = new SettingId(binding.sourceId(), key);
                 try {
-                    applyToBinding(sourceId, key, newRawValue, binding);
-                } catch (Exception ex) {
-                    keyFailed = true;
-                    logApplyFailure(key, binding, newRawValue, ex);
-                    eventPublisher.publishEvent(MarzEvent.failure(
-                            binding.bean(), key, newRawValue, sourceId, binding.sensitive(), ex));
+                    applyToBinding(sourceId, key, newRawValue, binding, sensitive);
+                    applied.add(setting);
+                } catch (ApplyException ex) {
+                    failed.add(setting);
+                    failures.putIfAbsent(key, ex.reason);
+                    logApplyFailure(setting, binding, ex);
+                    publish(binding, MarzEvent.failure(
+                            binding.bean(), key, newRawValue, sourceId, sensitive, ex.getCause()));
                 }
             }
+            applied.removeAll(failed);
+            failingSettings.removeAll(applied); // recovered: log the next failure as new
+        });
 
-            if (keyFailed) {
-                failedKeys.add(key);
-            } else {
-                // Key applied cleanly to every binding — clear any prior failure state.
-                failingKeys.remove(key);
-            }
-        }
-
-        return failedKeys;
+        return failures;
     }
 
     /**
-     * Apply a single resolved value to one binding. Throws if coercion or the
-     * volatile write fails, so the caller can isolate and report the failure.
+     * Apply a single resolved value to one binding.
+     *
+     * <p>The field is written first; the recorded state advances and the event is published
+     * only if that write succeeds. Competing writers of one binding are serialized, so the
+     * field and the recorded state always agree. Listeners run outside the lock so that a
+     * slow listener cannot block another writer.</p>
      */
-    private void applyToBinding(String sourceId, String key, String newRawValue, FieldBinding binding) {
-        final Object coerced;
-        if (newRawValue == null) {
+    private void applyToBinding(String sourceId, String key, String newRawValue,
+                                FieldBinding binding, boolean sensitive) throws ApplyException {
+        String raw = newRawValue;
+        if (raw == null) {
             // Removed key: revert to declared default if present, else retain current value.
-            String dv = binding.defaultValue();
-            if (dv == null || dv.isEmpty()) {
+            raw = binding.defaultValue();
+            if (raw == null || raw.isEmpty()) {
                 return; // retain last value — never write null to a (possibly primitive) field
             }
-            coerced = typeCoercer.coerce(dv, binding.targetType());
-        } else {
-            coerced = typeCoercer.coerce(newRawValue, binding.targetType());
         }
 
-        Object oldValue = binding.ref().getAndSet(coerced);
-        if (Objects.equals(oldValue, coerced)) {
-            return; // no-op — protects against duplicate WatchService events
+        final Object coerced;
+        try {
+            coerced = typeCoercer.coerce(raw, binding.targetType());
+        } catch (Exception e) {
+            throw new ApplyException(ApplyFailure.TYPE_MISMATCH, e);
         }
 
-        // ── VOLATILE FIELD WRITEBACK ──────────────────────────────
-        // The field is declared volatile by contract (enforced at startup by
-        // BeanPostProcessor). field.set() performs a volatile write, so all
-        // threads see the new value on their next read — ~5ns cost, zero IO.
-        //
-        // The AtomicReference above is for CAS-based dedup (this Objects.equals
-        // check) and health snapshots. The volatile field is the actual read
-        // path for application code.
-        if (binding.field() != null) {
-            try {
-                binding.field().set(binding.bean(), coerced);
-            } catch (IllegalAccessException | IllegalArgumentException e) {
-                // A reflective write failure is a wiring/programming error, not a bad
-                // config value — retrying cannot fix it (the BeanPostProcessor always
-                // makes the field accessible and correctly typed in production), so it
-                // is logged and skipped rather than triggering the retry path. This
-                // matches the original behavior; the KAN-98 isolate-and-retry path is
-                // reserved for coercion failures (thrown above, before this point).
-                log.error("MARZ: failed to write swapped value to {}.{}: {}",
-                        binding.beanClassName(), binding.fieldName(), e.getMessage());
+        final Object oldValue;
+        synchronized (binding.ref()) {
+            oldValue = binding.ref().get();
+            if (Objects.equals(oldValue, coerced)) {
+                return; // no-op — protects against duplicate WatchService events
             }
+            if (binding.field() != null) {
+                try {
+                    // The field is volatile by contract (enforced at startup by the
+                    // BeanPostProcessor), so all threads see the value on their next read.
+                    binding.field().set(binding.bean(), coerced);
+                } catch (Exception e) {
+                    throw new ApplyException(ApplyFailure.WRITE_FAILED, e);
+                }
+            }
+            binding.ref().set(coerced);
         }
 
-        if (binding.sensitive()) {
-            log.info("MARZ: {}.{} changed [{}] *** -> ***",
-                    binding.beanClassName(), binding.fieldName(), key);
-        } else {
-            log.info("MARZ: {}.{} changed [{}] {} -> {}",
-                    binding.beanClassName(), binding.fieldName(), key, oldValue, coerced);
-        }
+        log.info("MARZ: {}.{} changed [{}] {} -> {}",
+                binding.beanClassName(), binding.fieldName(), key,
+                sensitive ? Redaction.MASK : oldValue, sensitive ? Redaction.MASK : coerced);
 
-        eventPublisher.publishEvent(new MarzEvent(
-                binding.bean(), key, oldValue, coerced, sourceId, binding.sensitive()));
+        publish(binding, new MarzEvent(binding.bean(), key, oldValue, coerced, sourceId, sensitive));
     }
 
     /**
-     * Log an apply failure, deduping repeated failures of the same key down to
-     * DEBUG so a persistently bad value cannot flood the logs every cycle.
+     * Publish an event. A listener that throws is an application problem: the change has
+     * already happened (or already failed), so it must not alter the reported outcome.
      */
-    private void logApplyFailure(String key, FieldBinding binding, String newRawValue, Exception ex) {
-        String attempted = binding.sensitive() ? "***" : String.valueOf(newRawValue);
-        if (failingKeys.add(key)) {
-            log.error("MARZ: failed to apply key '{}' (value={}) to {}.{}: {}",
-                    key, attempted, binding.beanClassName(), binding.fieldName(), ex.getMessage());
+    private void publish(FieldBinding binding, MarzEvent event) {
+        try {
+            eventPublisher.publishEvent(event);
+        } catch (Exception e) {
+            log.error("MARZ: a MarzEvent listener failed for key '{}' on {}.{} ({}). "
+                            + "The outcome of the change is not affected.",
+                    event.getKey(), binding.beanClassName(), binding.fieldName(), Redaction.cause(e));
+        }
+    }
+
+    /**
+     * Log an apply failure without the rejected value, deduping repeated failures of the
+     * same setting down to DEBUG so a persistently bad value cannot flood the logs.
+     */
+    private void logApplyFailure(SettingId setting, FieldBinding binding, ApplyException ex) {
+        String source = Redaction.uri(setting.sourceId());
+        if (failingSettings.add(setting)) {
+            log.error("MARZ: could not apply key '{}' from {} to {}.{} (type {}): {} ({}). "
+                            + "The field keeps its current value.",
+                    setting.key(), source, binding.beanClassName(), binding.fieldName(),
+                    binding.targetType().getSimpleName(), ex.reason, Redaction.cause(ex));
         } else {
-            log.debug("MARZ: key '{}' still failing (value={}) on {}.{}: {}",
-                    key, attempted, binding.beanClassName(), binding.fieldName(), ex.getMessage());
+            log.debug("MARZ: key '{}' from {} still failing on {}.{}: {}",
+                    setting.key(), source, binding.beanClassName(), binding.fieldName(), ex.reason);
+        }
+    }
+
+    private static boolean isSensitive(List<FieldBinding> bindings, String sourceId) {
+        return bindings.stream().anyMatch(b -> b.sensitive() && b.sourceId().equals(sourceId));
+    }
+
+    /** Carries the reason a value was not applied from the write to the dispatcher. */
+    private static final class ApplyException extends Exception {
+        private final ApplyFailure reason;
+
+        ApplyException(ApplyFailure reason, Exception cause) {
+            super(reason.name(), cause);
+            this.reason = reason;
         }
     }
 
@@ -246,10 +299,16 @@ public class MarzRegistry {
     }
 
     /**
-     * @return all unique source URIs that have registered fields
+     * @param sourceUri a source, in any spelling accepted by {@link SourceIds#canonical}
+     * @return the keys bound to that source, one entry per bound field
      */
     public List<String> getKeysForSource(String sourceUri) {
-        return sourceToKeys.getOrDefault(sourceUri, Collections.emptyList());
+        String id = SourceIds.canonical(sourceUri);
+        List<String> keys = new ArrayList<>();
+        keyToBindings.forEach((key, bindings) -> bindings.stream()
+                .filter(b -> b.sourceId().equals(id))
+                .forEach(b -> keys.add(key)));
+        return Collections.unmodifiableList(keys);
     }
 
     /**
@@ -267,23 +326,38 @@ public class MarzRegistry {
     }
 
     /**
+     * Returns the current value of every setting, identified by source and key.
+     */
+    public Map<SettingId, FieldStateSnapshot> getSettingSnapshots() {
+        Map<SettingId, List<FieldBinding>> bySetting = new LinkedHashMap<>();
+        keyToBindings.forEach((key, bindings) -> bindings.forEach(b ->
+                bySetting.computeIfAbsent(new SettingId(b.sourceId(), key), id -> new ArrayList<>()).add(b)));
+
+        Map<SettingId, FieldStateSnapshot> snapshot = new LinkedHashMap<>();
+        bySetting.forEach((id, bindings) -> {
+            FieldBinding first = bindings.get(0);
+            snapshot.put(id, new FieldStateSnapshot(
+                    first.ref().get(),
+                    isSensitive(bindings, id.sourceId()),
+                    bindings.size(),
+                    first.targetType().getSimpleName()));
+        });
+        return snapshot;
+    }
+
+    /**
      * Returns a snapshot of all registered keys and their current values.
-     * Used by the agent heartbeat to report state to the platform.
+     *
+     * <p>A key that is bound to more than one source has no single value, so it is left out
+     * here. Use {@link #getSettingSnapshots()} to see every setting.</p>
      */
     public Map<String, FieldStateSnapshot> getStateSnapshot() {
-        Map<String, FieldStateSnapshot> snapshot = new ConcurrentHashMap<>();
-        keyToBindings.forEach((key, bindings) -> {
-            if (!bindings.isEmpty()) {
-                FieldBinding first = bindings.get(0);
-                Object currentValue = first.ref().get();
-                snapshot.put(key, new FieldStateSnapshot(
-                        currentValue,
-                        first.sensitive(),
-                        bindings.size(),
-                        first.targetType().getSimpleName()
-                ));
-            }
+        Map<String, FieldStateSnapshot> snapshot = new HashMap<>();
+        Set<String> ambiguous = new HashSet<>();
+        getSettingSnapshots().forEach((id, state) -> {
+            if (snapshot.put(id.key(), state) != null) ambiguous.add(id.key());
         });
+        snapshot.keySet().removeAll(ambiguous);
         return snapshot;
     }
 
@@ -312,20 +386,14 @@ public class MarzRegistry {
         if (bean == null) return 0;
         int[] removed = {0};
 
-        keyToBindings.forEach((key, bindings) -> {
-            int before = bindings.size();
-            bindings.removeIf(b -> b.bean() == bean);
-            int dropped = before - bindings.size();
-            if (dropped > 0) {
-                removed[0] += dropped;
-                if (bindings.isEmpty()) {
-                    // Remove the key only if it is still empty (guard against a
-                    // concurrent re-registration on the same key).
-                    keyToBindings.remove(key, bindings);
-                    sourceToKeys.values().forEach(keys -> keys.remove(key));
-                }
-            }
-        });
+        for (String key : keyToBindings.keySet()) {
+            keyToBindings.computeIfPresent(key, (k, bindings) -> {
+                int before = bindings.size();
+                bindings.removeIf(b -> b.bean() == bean);
+                removed[0] += before - bindings.size();
+                return bindings.isEmpty() ? null : bindings;
+            });
+        }
 
         if (removed[0] > 0) {
             log.debug("Unregistered {} @Marz binding(s) for destroyed bean {}",
@@ -339,10 +407,14 @@ public class MarzRegistry {
      */
     public void clear() {
         keyToBindings.clear();
-        sourceToKeys.clear();
-        failingKeys.clear();
+        failingSettings.clear();
         log.info("MarzRegistry cleared");
     }
+
+    /**
+     * Identity of a setting: the source that owns it and its key.
+     */
+    public record SettingId(String sourceId, String key) {}
 
     /**
      * Snapshot of a field's current state for reporting.

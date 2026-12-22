@@ -2,11 +2,15 @@ package com.mymarz.source;
 
 import com.mymarz.core.ConfigSource;
 import com.mymarz.core.MarzRegistry;
+import com.mymarz.core.Redaction;
+import com.mymarz.core.SourceIds;
 import com.mymarz.core.SourceStrategyResolver;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import java.io.IOException;
+import java.nio.ByteBuffer;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.*;
 import java.util.*;
 import java.util.concurrent.*;
@@ -23,6 +27,8 @@ import java.util.zip.CRC32;
  *   <li>Safety-net CRC32 poll every 60s in Mode A (insurance)</li>
  *   <li>On change: read file ONCE, diff against cached state, push ONLY
  *       changed keys to {@link MarzRegistry#onSourceChange}</li>
+ *   <li>On a missing, unreadable, blank or malformed file: keep the last accepted
+ *       settings and try again. Only a valid document can remove a setting</li>
  * </ul>
  *
  * @since 1.0.0
@@ -40,6 +46,9 @@ public class FileConfigSource implements ConfigSource {
     /** Marker file Kubernetes places in a projected ConfigMap/Secret volume directory. */
     static final String CONFIGMAP_DATA_LINK = "..data";
 
+    static final String BLANK_DOCUMENT =
+            "the document is blank (to remove every setting, use {} or a file with only a comment)";
+
     private final Path filePath;
     private final String uri;
     private final ConfigFormatParser parser;
@@ -48,7 +57,10 @@ public class FileConfigSource implements ConfigSource {
     private final boolean configMapMount;
 
     private volatile Map<String, String> cachedState = Map.of();
+    /** Checksum of the last fully accepted content; 0 until there is one. */
     private volatile long lastKnownChecksum;
+    /** The failure already reported at WARN, or null while the file loads cleanly. */
+    private volatile String reportedFailure;
     private volatile boolean running = false;
 
     private Thread watchThread;
@@ -66,8 +78,15 @@ public class FileConfigSource implements ConfigSource {
         this.configMapMount = isConfigMapMount(filePath);
 
         // Initial load
-        this.cachedState = loadAndParse();
-        this.lastKnownChecksum = computeChecksum();
+        if (Files.exists(filePath)) {
+            try {
+                Document document = load();
+                this.cachedState = document.settings();
+                this.lastKnownChecksum = document.checksum();
+            } catch (IOException | ConfigParseException e) {
+                reportLoadFailure(e);
+            }
+        }
 
         // KAN-100: surface the resolved detection mode at startup for supportability.
         if (configMapMount) {
@@ -95,7 +114,7 @@ public class FileConfigSource implements ConfigSource {
 
     @Override
     public String sourceId() {
-        return "file:" + filePath.toAbsolutePath();
+        return SourceIds.canonical("file:" + filePath);
     }
 
     @Override
@@ -316,44 +335,50 @@ public class FileConfigSource implements ConfigSource {
             if (!Files.isReadable(filePath)) {
                 // Retry once after 10ms (file may be mid-write)
                 Thread.sleep(10);
-                if (!Files.isReadable(filePath)) {
-                    log.warn("Config file temporarily unreadable: {}", filePath);
-                    return;
-                }
+            }
+
+            Document document;
+            try {
+                document = load();
+            } catch (IOException | ConfigParseException e) {
+                // Keep the accepted settings, and leave lastKnownChecksum alone so
+                // that the safety-net poll tries again.
+                reportLoadFailure(e);
+                return;
+            }
+            if (reportedFailure != null) {
+                log.info("Config file is valid again: {}", filePath);
+                reportedFailure = null;
             }
 
             Map<String, String> previousState = cachedState;
-            Map<String, String> newState = loadAndParse();
+            Map<String, String> newState = document.settings();
             Map<String, String> changedKeys = diff(previousState, newState);
 
+            Set<String> failed = Set.of();
             if (!changedKeys.isEmpty()) {
                 log.debug("Detected {} changed key(s) in {}", changedKeys.size(), filePath);
 
                 // KAN-98: push FIRST, then advance the cache only for keys that
-                // actually applied. A poison value no longer drops the rest of the
-                // batch (onSourceChange isolates per key) and the failed keys are
-                // retained at their previous cached value so the next detection
-                // cycle re-diffs and retries them instead of losing them forever.
-                Set<String> failed = registry.onSourceChange(sourceId(), changedKeys);
+                // actually applied. The failed keys are retained at their previous
+                // cached value so the next detection cycle re-diffs and retries them.
+                failed = registry.onSourceChange(sourceId(), changedKeys);
                 cachedState = advanceCache(previousState, newState, failed);
+            }
 
-                if (failed.isEmpty()) {
-                    lastKnownChecksum = computeChecksum();
-                } else {
-                    // Leave lastKnownChecksum stale so the 60s safety-net poll sees a
-                    // mismatch and re-triggers, retrying the failed keys until they
-                    // apply cleanly or the operator fixes the source value.
-                    log.warn("{} key(s) failed to apply for {} and will be retried: {}",
-                            failed.size(), filePath, failed);
-                }
+            if (failed.isEmpty()) {
+                lastKnownChecksum = document.checksum();
             } else {
-                // File content unchanged (might have been a metadata-only change)
-                lastKnownChecksum = computeChecksum();
+                // Leave lastKnownChecksum stale so the safety-net poll sees a
+                // mismatch and re-triggers, retrying the failed keys until they
+                // apply cleanly or the operator fixes the source value.
+                log.warn("{} key(s) failed to apply for {} and will be retried: {}",
+                        failed.size(), filePath, failed);
             }
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
         } catch (Exception e) {
-            log.error("Error processing file change for {}: {}", filePath, e.getMessage(), e);
+            log.error("Error processing file change for {}: {}", filePath, Redaction.cause(e));
         }
     }
 
@@ -427,26 +452,41 @@ public class FileConfigSource implements ConfigSource {
     // HELPERS
     // ═══════════════════════════════════════════════════════════════════
 
-    private Map<String, String> loadAndParse() {
-        try {
-            if (!Files.exists(filePath)) {
-                return Collections.emptyMap();
-            }
-            String content = Files.readString(filePath);
-            return Map.copyOf(parser.parse(content, uri));
-        } catch (IOException e) {
-            log.error("Failed to load config file {}: {}", filePath, e.getMessage());
-            return cachedState != null ? cachedState : Collections.emptyMap();
+    /** A valid document: its settings and the checksum of the bytes they were read from. */
+    private record Document(Map<String, String> settings, long checksum) {}
+
+    private Document load() throws IOException {
+        byte[] bytes = Files.readAllBytes(filePath);
+        String content = StandardCharsets.UTF_8.newDecoder().decode(ByteBuffer.wrap(bytes)).toString();
+        if (content.isBlank() && !cachedState.isEmpty()) {
+            // Most writers truncate a file before filling it, so a blank file is far more
+            // likely to be half written than to mean "remove every setting".
+            throw new ConfigParseException(BLANK_DOCUMENT);
         }
+        return new Document(Map.copyOf(parser.parseStrict(content, uri)), checksum(bytes));
+    }
+
+    private void reportLoadFailure(Exception e) {
+        String reason = e instanceof ConfigParseException ? e.getMessage() : "cannot read it (" + Redaction.cause(e) + ")";
+        if (reason.equals(reportedFailure)) {
+            log.debug("Config file {} is still not usable: {}", filePath, reason);
+        } else {
+            reportedFailure = reason;
+            log.warn("Config file {} was not accepted: {}. Keeping the last accepted settings and retrying.",
+                    filePath, reason);
+        }
+    }
+
+    private static long checksum(byte[] bytes) {
+        CRC32 crc = new CRC32();
+        crc.update(bytes);
+        return crc.getValue();
     }
 
     private long computeChecksum() {
         try {
             if (!Files.exists(filePath)) return 0L;
-            byte[] bytes = Files.readAllBytes(filePath);
-            CRC32 crc = new CRC32();
-            crc.update(bytes);
-            return crc.getValue();
+            return checksum(Files.readAllBytes(filePath));
         } catch (IOException e) {
             log.trace("CRC32 computation failed for {}: {}", filePath, e.getMessage());
             return lastKnownChecksum;
@@ -480,7 +520,7 @@ public class FileConfigSource implements ConfigSource {
      * @param filePath the resolved config file path
      * @return true if the parent directory looks like a ConfigMap/Secret mount
      */
-    static boolean isConfigMapMount(Path filePath) {
+    public static boolean isConfigMapMount(Path filePath) {
         if (filePath == null) return false;
         Path parent = filePath.getParent();
         if (parent == null) return false;

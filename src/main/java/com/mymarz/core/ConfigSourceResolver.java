@@ -1,12 +1,14 @@
 package com.mymarz.core;
 
 import com.mymarz.source.ConfigFormatParser;
+import com.mymarz.source.ConfigParseException;
 import com.mymarz.source.FileConfigSource;
 import com.mymarz.source.HttpConfigSource;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import java.net.URL;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.util.Collection;
@@ -30,6 +32,7 @@ public class ConfigSourceResolver {
     private final String defaultSource;
     private final long safetyNetIntervalMs;
 
+    /** Sources by identity, so that two spellings of one file share a watcher. */
     private final Map<String, ConfigSource> sources = new ConcurrentHashMap<>();
 
     public ConfigSourceResolver(ConfigFormatParser parser, MarzRegistry registry,
@@ -56,10 +59,11 @@ public class ConfigSourceResolver {
             return resolve(defaultSource);
         }
 
-        ConfigSource cached = sources.get(sourceUri);
+        String id = SourceIds.canonical(sourceUri);
+        ConfigSource cached = sources.get(id);
         if (cached != null) return cached;
         ConfigSource created = createSource(sourceUri);
-        if (created != null) sources.put(sourceUri, created);
+        if (created != null) sources.put(SourceIds.canonical(created.sourceId()), created);
         return created;
     }
 
@@ -68,7 +72,7 @@ public class ConfigSourceResolver {
         int started = 0;
         for (ConfigSource source : sources.values()) {
             try { source.start(); started++; }
-            catch (Exception e) { log.error("Failed to start source '{}': {}", source.sourceId(), e.getMessage()); }
+            catch (Exception e) { log.error("Failed to start source '{}': {}", Redaction.uri(source.sourceId()), Redaction.cause(e)); }
         }
         log.info("Started {} config source(s)", started);
     }
@@ -77,7 +81,7 @@ public class ConfigSourceResolver {
     public void stopAll() {
         for (ConfigSource source : sources.values()) {
             try { source.stop(); }
-            catch (Exception e) { log.error("Failed to stop source '{}': {}", source.sourceId(), e.getMessage()); }
+            catch (Exception e) { log.error("Failed to stop source '{}': {}", Redaction.uri(source.sourceId()), Redaction.cause(e)); }
         }
     }
 
@@ -131,7 +135,7 @@ public class ConfigSourceResolver {
                 Path filePath = Paths.get(resourceUrl.toURI());
                 String fileUri = "file://" + filePath.toAbsolutePath();
                 log.debug("Classpath '{}' resolved to filesystem: {}", uri, fileUri);
-                return createFileSource(fileUri);
+                return resolve(fileUri);
             } catch (Exception e) {
                 log.error("Failed to resolve classpath URI '{}' to filesystem: {}", uri, e.getMessage());
                 return null;
@@ -141,11 +145,14 @@ public class ConfigSourceResolver {
             log.info("Classpath resource '{}' is inside a JAR (protocol: {}). " +
                     "Initial values will load but changes require restart.", uri, resourceUrl.getProtocol());
             try (var is = resourceUrl.openStream()) {
-                String content = new String(is.readAllBytes());
-                Map<String, String> parsed = parser.parse(content, uri);
+                String content = new String(is.readAllBytes(), StandardCharsets.UTF_8);
+                Map<String, String> parsed = parser.parseStrict(content, uri);
                 return new StaticConfigSource(uri, parsed);
+            } catch (ConfigParseException e) {
+                log.error("Classpath resource '{}' was not accepted: {}", uri, e.getMessage());
+                return null;
             } catch (Exception e) {
-                log.error("Failed to read classpath resource '{}': {}", uri, e.getMessage());
+                log.error("Failed to read classpath resource '{}': {}", uri, Redaction.cause(e));
                 return null;
             }
         }

@@ -68,4 +68,16 @@ class SourceStrategyResolverTest {
         // Path with no parent directory
         assertThat(resolver.probeWatchService(rootFile)).isFalse();
     }
+
+    @Test
+    void probeWatchService_configMapMount_watchesWithoutWritingAProbe(@TempDir Path tempDir) throws IOException {
+        Files.createDirectory(tempDir.resolve("..v1"));
+        Files.createSymbolicLink(tempDir.resolve("..data"), Path.of("..v1"));
+        var before = Files.getLastModifiedTime(tempDir);
+
+        assertThat(resolver.resolveFileStrategy(tempDir.resolve("marz.yml"), false))
+                .isEqualTo(SourceStrategyResolver.Strategy.WATCHSERVICE);
+
+        assertThat(Files.getLastModifiedTime(tempDir)).isEqualTo(before);
+    }
 }

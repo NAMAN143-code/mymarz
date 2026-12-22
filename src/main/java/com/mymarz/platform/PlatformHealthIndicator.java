@@ -1,5 +1,6 @@
 package com.mymarz.platform;
 
+import com.mymarz.core.Redaction;
 import org.springframework.boot.actuate.health.Health;
 import org.springframework.boot.actuate.health.HealthIndicator;
 
@@ -25,7 +26,7 @@ public class PlatformHealthIndicator implements HealthIndicator {
 
     public PlatformHealthIndicator(PlatformAgent agent, String endpoint) {
         this.agent = agent;
-        this.endpoint = endpoint;
+        this.endpoint = Redaction.uri(endpoint);
     }
 
     @Override
