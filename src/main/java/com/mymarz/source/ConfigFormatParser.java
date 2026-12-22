@@ -1,10 +1,13 @@
 package com.mymarz.source;
 
+import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.mymarz.core.Redaction;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.yaml.snakeyaml.Yaml;
+import org.yaml.snakeyaml.error.MarkedYAMLException;
 
 import java.io.StringReader;
 import java.util.Collections;
@@ -32,8 +35,32 @@ public class ConfigFormatParser {
      * @param content raw file/response content
      * @param uri     source URI (used for format detection)
      * @return flattened dot-notation key-value map; empty map on error
+     * @deprecated an empty result can mean "no settings" or "broken document". Use
+     *             {@link #parseStrict} and keep the previous settings when it throws.
      */
+    @Deprecated(since = "0.1.3")
     public Map<String, String> parse(String content, String uri) {
+        try {
+            return parseStrict(content, uri);
+        } catch (ConfigParseException e) {
+            log.error("Failed to parse config from '{}': {}", Redaction.uri(uri), e.getMessage());
+            return Collections.emptyMap();
+        }
+    }
+
+    /**
+     * Parse config content into a flat key-value map, or fail.
+     *
+     * <p>A blank document, a document with only comments and an empty map are valid and have
+     * no settings. A syntax error, or a root that is not a map, is a failure.</p>
+     *
+     * @param content raw file/response content
+     * @param uri     source URI (used for format detection)
+     * @return flattened dot-notation key-value map
+     * @throws ConfigParseException if the document is not valid configuration; the message
+     *                              does not quote the document
+     */
+    public Map<String, String> parseStrict(String content, String uri) {
         if (content == null || content.isBlank()) {
             return Collections.emptyMap();
         }
@@ -44,10 +71,23 @@ public class ConfigFormatParser {
                 case "properties" -> parseProperties(content);
                 default           -> parseYaml(content);
             };
-        } catch (Exception e) {
-            log.error("Failed to parse config from '{}' as {}: {}", uri, format, e.getMessage());
-            return Collections.emptyMap();
+        } catch (ConfigParseException e) {
+            throw e;
+        } catch (Exception | StackOverflowError e) { // the latter from a self-referencing YAML anchor
+            throw new ConfigParseException("invalid " + format + position(e));
         }
+    }
+
+    private static String position(Throwable e) {
+        if (e instanceof MarkedYAMLException yaml && yaml.getProblemMark() != null) {
+            return " at line " + (yaml.getProblemMark().getLine() + 1)
+                    + ", column " + (yaml.getProblemMark().getColumn() + 1);
+        }
+        if (e instanceof JsonProcessingException json && json.getLocation() != null) {
+            return " at line " + json.getLocation().getLineNr()
+                    + ", column " + json.getLocation().getColumnNr();
+        }
+        return "";
     }
 
     // -------------------------------------------------------------------------
@@ -57,9 +97,11 @@ public class ConfigFormatParser {
     private Map<String, String> parseYaml(String content) {
         Yaml yaml = new Yaml();
         Object loaded = yaml.load(content);
+        if (loaded == null) {
+            return Collections.emptyMap(); // only comments
+        }
         if (!(loaded instanceof Map)) {
-            log.warn("YAML content did not produce a Map at root level");
-            return Collections.emptyMap();
+            throw new ConfigParseException("invalid yaml: the document root is not a map");
         }
         Map<String, String> result = new LinkedHashMap<>();
         flatten("", (Map<?, ?>) loaded, result);
@@ -69,6 +111,9 @@ public class ConfigFormatParser {
     private Map<String, String> parseJson(String content) throws Exception {
         Map<String, Object> raw = JSON_MAPPER.readValue(
                 content, new TypeReference<Map<String, Object>>() {});
+        if (raw == null) {
+            throw new ConfigParseException("invalid json: the document root is not a map");
+        }
         Map<String, String> result = new LinkedHashMap<>();
         flatten("", raw, result);
         return result;

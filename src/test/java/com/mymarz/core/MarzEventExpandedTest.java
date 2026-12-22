@@ -180,13 +180,15 @@ class MarzEventExpandedTest {
     // ═══════════════════════════════════════════════════════════════════
 
     @Test
-    @DisplayName("all five getters return constructor inputs")
+    @DisplayName("getters return constructor inputs, with sensitive values masked unless asked for")
     void allGettersRoundTrip() {
         MarzEvent e = new MarzEvent(this, "K", "O", "N", "S", true);
 
         assertThat(e.getKey()).isEqualTo("K");
-        assertThat(e.getOldValue()).isEqualTo("O");
-        assertThat(e.getNewValue()).isEqualTo("N");
+        assertThat(e.getOldValue()).isEqualTo("***");
+        assertThat(e.getNewValue()).isEqualTo("***");
+        assertThat(e.getUnmaskedOldValue()).isEqualTo("O");
+        assertThat(e.getUnmaskedNewValue()).isEqualTo("N");
         assertThat(e.getConfigSource()).isEqualTo("S");
         assertThat(e.isSensitive()).isTrue();
     }

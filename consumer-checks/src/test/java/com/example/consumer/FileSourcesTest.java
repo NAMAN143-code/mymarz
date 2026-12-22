@@ -1,0 +1,156 @@
+package com.example.consumer;
+
+import com.mymarz.annotation.Marz;
+import org.awaitility.Awaitility;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.DisplayName;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.condition.EnabledIfSystemProperty;
+import org.junit.jupiter.api.extension.ExtendWith;
+import org.springframework.boot.autoconfigure.EnableAutoConfiguration;
+import org.springframework.boot.builder.SpringApplicationBuilder;
+import org.springframework.boot.test.system.CapturedOutput;
+import org.springframework.boot.test.system.OutputCaptureExtension;
+import org.springframework.context.annotation.Import;
+
+import java.io.IOException;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.StandardCopyOption;
+import java.time.Duration;
+
+import static org.assertj.core.api.Assertions.assertThat;
+
+/** Live file changes. The files are rewritten while the application runs. */
+@ExtendWith(OutputCaptureExtension.class)
+class FileSourcesTest {
+
+    private static final Path A = Path.of("target/live/a.yml");
+    private static final Path B = Path.of("target/live/b.yml");
+    private static final String SECRET = "sk-placeholder-0000";
+
+    static class Limits {
+        @Marz(key = "limit", source = "file://target/live/a.yml", defaultValue = "2")
+        volatile int fromA;
+        @Marz(key = "limit", source = "file://target/live/b.yml", defaultValue = "2")
+        volatile int fromB;
+        @Marz(key = "marker", source = "file://target/live/a.yml")
+        volatile int marker;
+        @Marz(key = "absent.key", source = "file://target/live/a.yml", defaultValue = "7")
+        volatile int absent;
+        @Marz(key = "secret", source = "file://target/live/a.yml", sensitive = true)
+        volatile int secret;
+    }
+
+    @EnableAutoConfiguration
+    @Import(Limits.class)
+    static class App {}
+
+    @BeforeEach
+    void files() throws IOException {
+        Files.createDirectories(A.getParent());
+        Files.writeString(A, "limit: 10\nmarker: 1\n");
+        Files.writeString(B, "limit: 20\n");
+    }
+
+    private static void eventually(org.awaitility.core.ThrowingRunnable check) {
+        Awaitility.await().atMost(Duration.ofSeconds(20)).untilAsserted(check);
+    }
+
+    @Test
+    @DisplayName("two files with the same key stay independent")
+    void independentFiles() throws IOException {
+        try (var context = new SpringApplicationBuilder(App.class).run()) {
+            Limits limits = context.getBean(Limits.class);
+            assertThat(limits.fromA).isEqualTo(10);
+            assertThat(limits.fromB).isEqualTo(20);
+
+            Files.writeString(A, "limit: 11\nmarker: 2\n");
+            eventually(() -> assertThat(limits.marker).isEqualTo(2));
+
+            assertThat(limits.fromA).isEqualTo(11);
+            assertThat(limits.fromB).isEqualTo(20);
+        }
+    }
+
+    @Test
+    @DisplayName("a broken document keeps the value, and the next valid one applies")
+    void brokenDocument() throws Exception {
+        try (var context = new SpringApplicationBuilder(App.class).run()) {
+            Limits limits = context.getBean(Limits.class);
+
+            Files.writeString(A, "limit: [oops\n");
+            Thread.sleep(1500); // well past the 50 ms debounce: there is no change to wait for
+            assertThat(limits.fromA).isEqualTo(10);
+
+            Files.writeString(A, "limit: 12\nmarker: 2\n");
+            eventually(() -> assertThat(limits.fromA).isEqualTo(12));
+        }
+    }
+
+    @Test
+    @DisplayName("a missing key does not change the file")
+    void inputIsNotRewritten() throws IOException {
+        String before = "limit: 10   # keep this comment\nmarker: 1\n";
+        Files.writeString(A, before);
+        try (var context = new SpringApplicationBuilder(App.class).run()) {
+            assertThat(context.getBean(Limits.class).absent).isEqualTo(7);
+        }
+        assertThat(Files.readString(A)).isEqualTo(before);
+    }
+
+    @Test
+    @DisplayName("a rejected sensitive value does not reach the log, at startup or later")
+    void sensitiveValue(CapturedOutput output) throws IOException {
+        Files.writeString(A, "marker: 1\nsecret: " + SECRET + "\n");
+        try (var context = new SpringApplicationBuilder(App.class).run()) {
+            Limits limits = context.getBean(Limits.class);
+            Files.writeString(A, "marker: 2\nsecret: " + SECRET + "-again\n");
+            eventually(() -> assertThat(limits.marker).isEqualTo(2));
+        }
+        assertThat(output.getAll()).contains("secret").doesNotContain(SECRET);
+    }
+
+    // ── ConfigMap on a read-only volume ─────────────────────────────
+
+    static class Mounted {
+        @Marz(key = "limit")
+        volatile int limit;
+    }
+
+    @EnableAutoConfiguration
+    @Import(Mounted.class)
+    static class MountedApp {}
+
+    @Test
+    @EnabledIfSystemProperty(named = "readonly.mount", matches = "/.+")
+    @DisplayName("a ConfigMap on a read-only volume is watched, not polled every 30 seconds")
+    void readOnlyConfigMap(CapturedOutput output) throws IOException {
+        Path source = Path.of(System.getProperty("readonly.source"));
+        Path mount = Path.of(System.getProperty("readonly.mount"));
+        version(source, "..v1", 1);
+        Files.deleteIfExists(source.resolve("marz.yml"));
+        Files.createSymbolicLink(source.resolve("marz.yml"), Path.of("..data", "marz.yml"));
+        assertThat(Files.isWritable(mount)).as("mount is read-only").isFalse();
+
+        try (var context = new SpringApplicationBuilder(MountedApp.class)
+                .run("--marz.default-source=file://" + mount.resolve("marz.yml"))) {
+            Mounted bean = context.getBean(Mounted.class);
+            assertThat(bean.limit).isEqualTo(1);
+            assertThat(output.getAll()).contains("strategy=WATCHSERVICE, mount=KUBERNETES_CONFIGMAP");
+
+            version(source, "..v2", 2);
+            eventually(() -> assertThat(bean.limit).isEqualTo(2)); // 20 s, below any backup poll
+        }
+    }
+
+    /** Publish a ConfigMap version the way the kubelet does: swap the ..data link atomically. */
+    private static void version(Path dir, String name, int limit) throws IOException {
+        Files.createDirectories(dir.resolve(name));
+        Files.writeString(dir.resolve(name).resolve("marz.yml"), "limit: " + limit + "\n");
+        Files.deleteIfExists(dir.resolve("..data_tmp"));
+        Files.createSymbolicLink(dir.resolve("..data_tmp"), Path.of(name));
+        Files.move(dir.resolve("..data_tmp"), dir.resolve("..data"),
+                StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
+    }
+}

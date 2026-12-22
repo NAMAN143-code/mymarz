@@ -45,7 +45,7 @@ class EdgeCaseTest {
     class ConcurrentSwaps {
 
         @Test
-        @DisplayName("concurrent onSourceChange with same key — CAS dedup prevents race")
+        @DisplayName("concurrent onSourceChange with same key — field and recorded state agree")
         void concurrentSameKey() throws Exception {
             AtomicReference<Object> ref = new AtomicReference<>(0);
             Field field = VolatileHolder.class.getDeclaredField("value");
@@ -77,10 +77,12 @@ class EdgeCaseTest {
             assertThat(finalVal).isInstanceOf(Integer.class);
             int intVal = (int) finalVal;
             assertThat(intVal).isBetween(1, 100);
+            // Writes are serialized, so the field never ends on a different value than the state.
+            assertThat(field.get(binding.bean())).isEqualTo(finalVal);
         }
 
         @Test
-        @DisplayName("concurrent onSourceChange from different sources — both apply")
+        @DisplayName("concurrent changes from the file and an authorized platform — field and state agree")
         void concurrentDifferentSources() throws Exception {
             AtomicReference<Object> ref = new AtomicReference<>(false);
             Field field = VolatileHolder.class.getDeclaredField("flag");
@@ -99,7 +101,7 @@ class EdgeCaseTest {
             });
             Future<?> f2 = pool.submit(() -> {
                 try { latch.await(); } catch (InterruptedException e) { Thread.currentThread().interrupt(); }
-                registry.onSourceChange("platform://marz", Map.of("feature.x", "false"));
+                registry.onPlatformChange(Map.of("feature.x", "false"), true);
             });
 
             latch.countDown();
@@ -109,6 +111,7 @@ class EdgeCaseTest {
 
             // Value should be either true or false (both valid outcomes)
             assertThat(ref.get()).isIn(true, false);
+            assertThat(field.get(binding.bean())).isEqualTo(ref.get());
         }
     }
 

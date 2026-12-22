@@ -77,7 +77,7 @@ class MarzAopProxyTest {
         assertThat(target.isEnabled()).isFalse();
 
         // Swap is visible both on the target and through a method invoked on the proxy.
-        registry.onSourceChange("file:///c.yml", Map.of("feature.enabled", "true"));
+        registry.onSourceChange("platform://marz", Map.of("feature.enabled", "true"));
         assertThat(target.enabled).isTrue();
         assertThat(((FeatureService) proxy).isEnabled()).isTrue();
     }
@@ -97,7 +97,7 @@ class MarzAopProxyTest {
         assertThat(registry.getBindings("feature.enabled")).hasSize(1);
         assertThat(registry.getBindings("feature.enabled").get(0).bean()).isSameAs(target);
 
-        registry.onSourceChange("file:///c.yml", Map.of("feature.enabled", "true"));
+        registry.onSourceChange("platform://marz", Map.of("feature.enabled", "true"));
         assertThat(proxy.isEnabled()).isTrue();
     }
 

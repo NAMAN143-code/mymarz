@@ -21,8 +21,13 @@ import java.lang.annotation.Target;
  *
  * <p><strong>Write path:</strong> When the config source detects a change,
  * the new value is written to the volatile field via reflection from a
- * background thread. The volatile write guarantees immediate visibility
- * to all application threads.</p>
+ * background thread. The volatile write guarantees that every thread sees it on its
+ * next read. Fields are updated one at a time, so a request can see the new value of one
+ * field and the old value of another.</p>
+ *
+ * <p><strong>Initialization:</strong> the first value is applied after the bean's
+ * initialization callbacks. A constructor or {@code @PostConstruct} method still sees the
+ * field initializer, and a value copied there never changes.</p>
  *
  * <p>Minimal usage:</p>
  * <pre>
@@ -35,11 +40,9 @@ import java.lang.annotation.Target;
  * &#64;Marz(
  *     key = "rate.limit.max-requests",
  *     source = "file:///etc/myapp/config.yml",
- *     safetyNetInterval = 60000,
  *     defaultValue = "100",
  *     type = MarzType.INTEGER,
- *     description = "Maximum API requests per minute",
- *     requiresApproval = true
+ *     description = "Maximum API requests per minute"
  * )
  * private volatile int maxRequests;
  * </pre>
@@ -70,12 +73,11 @@ public @interface Marz {
     String source() default "platform://marz";
 
     /**
-     * Safety-net CRC32 check interval in milliseconds. WatchService is the primary
-     * event-driven mechanism; this periodic checksum runs as insurance for edge cases
-     * (NFS mounts, macOS kqueue delays). Minimum: 500ms.
-     * Set to {@code -1} for push-only mode (platform WebSocket, no file polling).
+     * Reserved. The value is checked at startup but does not change how often a source is
+     * read: file sources run a fixed backup check, and HTTP sources use
+     * {@code marz.safety-net-interval-ms}.
      *
-     * @return safety-net interval in ms (default: 60000)
+     * @return interval in ms (default: 60000); currently has no effect
      */
     long safetyNetInterval() default 60_000L;
 
@@ -103,17 +105,18 @@ public @interface Marz {
     String description() default "";
 
     /**
-     * Whether changes require RBAC approval in the platform.
-     * Ignored when source is not {@code platform://marz}.
+     * Reserved for a future approval workflow. <strong>Not enforced:</strong> setting it does
+     * not block or delay any change.
      *
-     * @return true if approval is required (default: false)
+     * @return the declared intent (default: false); currently has no effect
      */
     boolean requiresApproval() default false;
 
     /**
      * Whether this config value is sensitive (e.g., secrets, tokens, PII).
-     * When {@code true}, values are masked as {@code ***} in all log output,
-     * {@link com.mymarz.core.MarzEvent#toString()}, and heartbeat reports.
+     * When {@code true}, MARZ masks values as {@code ***} in its log output, in
+     * {@link com.mymarz.core.MarzEvent} and in platform reports, and never writes them to a file.
+     * This is protection against accidental disclosure, not a replacement for a secrets manager.
      *
      * @return true if value should be masked in logs (default: false)
      */

@@ -1,0 +1,6 @@
+feature:
+  new-checkout:
+    enabled: true
+rate:
+  limit:
+    max-requests: 200

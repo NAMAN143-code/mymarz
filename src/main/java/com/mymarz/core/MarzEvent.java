@@ -1,19 +1,22 @@
 package com.mymarz.core;
 
+import com.mymarz.type.MarzTypeException;
 import org.springframework.context.ApplicationEvent;
 
 /**
  * Published via Spring's {@link org.springframework.context.ApplicationEventPublisher}
  * whenever a {@code @Marz} field value changes at runtime.
  *
- * <p>When the field is marked {@code @Marz(sensitive = true)}, both
- * {@code oldValue} and {@code newValue} are masked as {@code ***} in
- * {@link #toString()} to prevent secrets from leaking into logs.</p>
+ * <p>When the field is marked {@code @Marz(sensitive = true)},
+ * {@link #getOldValue()}, {@link #getNewValue()} and {@link #toString()} return
+ * {@code ***}, so a listener that logs events cannot leak a secret by accident. A
+ * listener that needs the real value asks for it with {@link #getUnmaskedNewValue()}
+ * or {@link #getUnmaskedOldValue()}.</p>
  *
  * <p><strong>Failure events</strong> (KAN-98): when a change cannot be applied —
  * e.g. an un-coercible value such as {@code "abc"} for an {@code int} key — a
  * failure event is published instead of a change event. Failure events carry the
- * offending raw value as {@link #getNewValue()} and the cause via
+ * offending raw value as {@link #getNewValue()} (masked when sensitive) and the cause via
  * {@link #getFailure()}, and report {@code true} from {@link #isFailure()}. This
  * is the seam the observability module (ADR-008) consumes for a swap-failure
  * metric; ordinary change listeners can ignore them via {@code !event.isFailure()}.</p>
@@ -22,7 +25,7 @@ import org.springframework.context.ApplicationEvent;
  */
 public class MarzEvent extends ApplicationEvent {
 
-    private static final String MASKED = "***";
+    private static final String MASKED = Redaction.MASK;
 
     private final String key;
     private final Object oldValue;
@@ -58,9 +61,12 @@ public class MarzEvent extends ApplicationEvent {
         this.key = key;
         this.oldValue = oldValue;
         this.newValue = newValue;
-        this.configSource = configSource;
+        this.configSource = Redaction.uri(configSource);
         this.sensitive = sensitive;
-        this.failure = failure;
+        // Messages from converters and field access can quote the value.
+        this.failure = failure != null && sensitive
+                ? new MarzTypeException("value could not be applied (" + Redaction.cause(failure) + ")")
+                : failure;
     }
 
     /**
@@ -81,15 +87,27 @@ public class MarzEvent extends ApplicationEvent {
     }
 
     public String getKey() { return key; }
-    public Object getOldValue() { return oldValue; }
-    public Object getNewValue() { return newValue; }
+
+    /** @return the previous value, or {@code ***} when the setting is sensitive */
+    public Object getOldValue() { return sensitive ? MASKED : oldValue; }
+
+    /** @return the new value, or {@code ***} when the setting is sensitive */
+    public Object getNewValue() { return sensitive ? MASKED : newValue; }
+
+    /** @return the previous value even when it is sensitive. Never log the result. */
+    public Object getUnmaskedOldValue() { return oldValue; }
+
+    /** @return the new value even when it is sensitive. Never log the result. */
+    public Object getUnmaskedNewValue() { return newValue; }
+
+    /** @return the source of the change, without URI credentials or query parameters */
     public String getConfigSource() { return configSource; }
     public boolean isSensitive() { return sensitive; }
 
     /** @return {@code true} if this event represents a change that failed to apply. */
     public boolean isFailure() { return failure != null; }
 
-    /** @return the apply-failure cause, or {@code null} for a normal change event. */
+    /** @return the apply-failure cause (without the original exception when sensitive), or {@code null} for a normal change event. */
     public Throwable getFailure() { return failure; }
 
     @Override

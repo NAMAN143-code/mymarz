@@ -14,6 +14,7 @@ import com.mymarz.source.ConfigFormatParser;
 import com.mymarz.type.TypeCoercer;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.boot.autoconfigure.AutoConfiguration;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnClass;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnMissingBean;
@@ -22,8 +23,8 @@ import org.springframework.boot.context.properties.EnableConfigurationProperties
 import org.springframework.context.ApplicationEventPublisher;
 import org.springframework.context.SmartLifecycle;
 import org.springframework.context.annotation.Bean;
-
-import java.util.List;
+import org.springframework.context.annotation.Configuration;
+import org.springframework.core.env.Environment;
 
 @AutoConfiguration
 @ConditionalOnProperty(prefix = "marz", name = "enabled", havingValue = "true", matchIfMissing = true)
@@ -55,8 +56,8 @@ public class MarzAutoConfiguration {
     }
 
     @Bean @ConditionalOnMissingBean
-    public SelfRegistrar selfRegistrar() {
-        return new SelfRegistrar();
+    public SelfRegistrar selfRegistrar(MarzProperties properties) {
+        return new SelfRegistrar(properties.isWriteBackEnabled());
     }
 
     @Bean
@@ -86,59 +87,69 @@ public class MarzAutoConfiguration {
     }
 
     // ═══════════════════════════════════════════════════════════════════
-    // PLATFORM AGENT (conditional on marz.platform.api-key)
+    // PLATFORM AGENT (experimental, conditional on marz.platform.api-key)
     // ═══════════════════════════════════════════════════════════════════
 
-    @Bean
+    @Configuration(proxyBeanMethods = false)
     @ConditionalOnProperty(prefix = "marz.platform", name = "api-key")
-    @ConditionalOnMissingBean
-    public PlatformAgent platformAgent(MarzProperties properties,
-                                        List<PlatformMessageHandler> handlers) {
-        return new PlatformAgent(properties.getPlatform(), handlers);
-    }
+    static class PlatformConfiguration {
 
-    @Bean
-    @ConditionalOnProperty(prefix = "marz.platform", name = "api-key")
-    @ConditionalOnMissingBean
-    public RegistrationHandler registrationHandler(MarzRegistry registry, PlatformAgent agent,
-                                                     MarzProperties properties,
-                                                     org.springframework.core.env.Environment env) {
-        String appName = env.getProperty("spring.application.name", "unknown");
-        String environment = properties.getPlatform().getEnvironment();
-        if (environment == null || environment.isEmpty()) {
-            String[] profiles = env.getActiveProfiles();
-            environment = profiles.length > 0 ? profiles[0] : "default";
+        /** The handlers need the agent, so the agent looks them up when it starts. */
+        @Bean
+        @ConditionalOnMissingBean
+        PlatformAgent platformAgent(MarzProperties properties, ObjectProvider<PlatformMessageHandler> handlers) {
+            return new PlatformAgent(properties.getPlatform(), () -> handlers.orderedStream().toList());
         }
-        return new RegistrationHandler(registry, agent, properties.getPlatform(), appName, environment);
+
+        @Bean
+        @ConditionalOnMissingBean
+        RegistrationHandler registrationHandler(MarzRegistry registry, PlatformAgent agent,
+                                                MarzProperties properties, Environment env) {
+            String appName = env.getProperty("spring.application.name", "unknown");
+            String environment = properties.getPlatform().getEnvironment();
+            if (environment == null || environment.isEmpty()) {
+                String[] profiles = env.getActiveProfiles();
+                environment = profiles.length > 0 ? profiles[0] : "default";
+            }
+            return new RegistrationHandler(registry, agent, properties.getPlatform(), appName, environment);
+        }
+
+        @Bean
+        @ConditionalOnMissingBean
+        ConfigUpdateHandler configUpdateHandler(MarzRegistry registry, PlatformAgent agent,
+                                                MarzProperties properties,
+                                                RegistrationHandler registrationHandler) {
+            return new ConfigUpdateHandler(registry, agent,
+                    properties.getPlatform().getApiKey(), registrationHandler.getInstanceId(),
+                    properties.getPlatform().isOverrideLocalSources(), properties.isWriteBackEnabled());
+        }
+
+        @Bean
+        SmartLifecycle marzPlatformLifecycle(PlatformAgent agent) {
+            return new SmartLifecycle() {
+                private volatile boolean running = false;
+                @Override public void start() { agent.start(); running = true; }
+                @Override public void stop() { agent.stop(); running = false; }
+                @Override public boolean isRunning() { return running; }
+                @Override public int getPhase() { return Integer.MAX_VALUE; }
+            };
+        }
     }
 
-    @Bean
-    @ConditionalOnProperty(prefix = "marz.platform", name = "api-key")
-    @ConditionalOnMissingBean
-    public ConfigUpdateHandler configUpdateHandler(MarzRegistry registry, PlatformAgent agent,
-                                                     MarzProperties properties,
-                                                     RegistrationHandler registrationHandler) {
-        return new ConfigUpdateHandler(registry, agent,
-                properties.getPlatform().getApiKey(), registrationHandler.getInstanceId());
-    }
-
-    @Bean
-    @ConditionalOnProperty(prefix = "marz.platform", name = "api-key")
+    /**
+     * Kept in its own class because {@link PlatformHealthIndicator} implements an Actuator
+     * interface. Spring inspects every method signature of a configuration class it loads, so
+     * naming that type anywhere else breaks startup for applications without Actuator.
+     */
+    @Configuration(proxyBeanMethods = false)
     @ConditionalOnClass(name = "org.springframework.boot.actuate.health.HealthIndicator")
-    @ConditionalOnMissingBean(PlatformHealthIndicator.class)
-    public PlatformHealthIndicator platformHealthIndicator(PlatformAgent agent, MarzProperties properties) {
-        return new PlatformHealthIndicator(agent, properties.getPlatform().getEndpoint());
-    }
-
-    @Bean
     @ConditionalOnProperty(prefix = "marz.platform", name = "api-key")
-    public SmartLifecycle marzPlatformLifecycle(PlatformAgent agent) {
-        return new SmartLifecycle() {
-            private volatile boolean running = false;
-            @Override public void start() { agent.start(); running = true; }
-            @Override public void stop() { agent.stop(); running = false; }
-            @Override public boolean isRunning() { return running; }
-            @Override public int getPhase() { return Integer.MAX_VALUE; }
-        };
+    static class PlatformHealthConfiguration {
+
+        @Bean
+        @ConditionalOnMissingBean
+        PlatformHealthIndicator platformHealthIndicator(PlatformAgent agent, MarzProperties properties) {
+            return new PlatformHealthIndicator(agent, properties.getPlatform().getEndpoint());
+        }
     }
 }

@@ -62,11 +62,8 @@ public class TypeCoercer {
             }
             // Complex types — JSON deserialization
             return objectMapper.readValue(rawValue, targetType);
-        } catch (MarzTypeException e) {
-            throw e;
         } catch (Exception e) {
-            throw new MarzTypeException(
-                    "Failed to coerce value '" + rawValue + "' to " + targetType.getSimpleName(), e);
+            throw coercionFailure(targetType.getSimpleName(), e);
         }
     }
 
@@ -92,10 +89,8 @@ public class TypeCoercer {
         try {
             return doCoerce(rawValue, resolvedType, field);
         } catch (Exception e) {
-            throw new MarzTypeException(
-                    "Failed to coerce value '" + rawValue + "' to " + resolvedType
-                            + " for field " + field.getDeclaringClass().getSimpleName() + "." + field.getName(),
-                    e);
+            throw coercionFailure(resolvedType + " for field "
+                    + field.getDeclaringClass().getSimpleName() + "." + field.getName(), e);
         }
     }
 
@@ -150,6 +145,16 @@ public class TypeCoercer {
         if ("false".equals(trimmed) || "0".equals(trimmed) || "no".equals(trimmed)) {
             return Boolean.FALSE;
         }
-        throw new MarzTypeException("Cannot parse boolean from: '" + value + "'");
+        throw new IllegalArgumentException("not a boolean");
+    }
+
+    /**
+     * Describe a failure without the value. The converter does not know whether a setting is
+     * sensitive, and the underlying exceptions quote their input, so neither the value nor the
+     * original exception is attached.
+     */
+    private static MarzTypeException coercionFailure(String target, Exception cause) {
+        return new MarzTypeException(
+                "Failed to coerce value to " + target + " (" + cause.getClass().getSimpleName() + ")");
     }
 }

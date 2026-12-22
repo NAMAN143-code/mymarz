@@ -27,7 +27,20 @@ jobs:
           cache: maven
 
       - name: Build and Test
-        run: mvn clean verify -B
+        run: mvn clean install -B
+
+      # A separate application that uses the installed JAR the way a customer does.
+      - name: Consumer checks (without Actuator, on a read-only volume)
+        run: |
+          VERSION=$(mvn -q -B help:evaluate -Dexpression=project.version -DforceStdout)
+          echo "MARZ_VERSION=$VERSION" >> "$GITHUB_ENV"
+          mkdir -p /tmp/marz-rw /tmp/marz-ro
+          sudo mount --bind /tmp/marz-rw /tmp/marz-ro
+          sudo mount -o remount,bind,ro /tmp/marz-ro
+          mvn -B -f consumer-checks/pom.xml clean verify -Dmarz.version="$VERSION" -Dreadonly.source=/tmp/marz-rw -Dreadonly.mount=/tmp/marz-ro
+
+      - name: Consumer checks (with Actuator)
+        run: mvn -B -f consumer-checks/pom.xml clean verify -Pactuator -Dmarz.version="$MARZ_VERSION"
 
       - name: Upload Coverage Report
         if: matrix.java == '17'

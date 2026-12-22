@@ -7,7 +7,7 @@
 
 **Runtime configuration management for Java — change config values without restarting your application.**
 
-MARZ is a Spring annotation library that enables true JVM-level hot-swapping of configuration values. Annotate a field with `@Marz`, point it at a config file, and the value updates in memory the instant the file changes. No restart. No refresh endpoint. No SDK calls. Just an annotation.
+MARZ is a Spring annotation library that enables true JVM-level hot-swapping of configuration values. Annotate a field with `@Marz`, point it at a config file, and the value updates in memory shortly after the file changes. No restart. No refresh endpoint. No SDK calls. Just an annotation.
 
 ## How It's Different
 
@@ -16,11 +16,11 @@ MARZ is a Spring annotation library that enables true JVM-level hot-swapping of 
 | Spring `@RefreshScope` | Recreates entire bean | Actuator `/refresh` call | Bean-level |
 | LaunchDarkly / Unleash | SDK method calls | No | Per-evaluation |
 | Spring Cloud Config | Properties reload | Yes (or actuator) | Application-level |
-| **MARZ** | **`AtomicReference` swap via OS file events** | **No** | **Field-level** |
+| **MARZ** | **`volatile` field write, triggered by OS file events** | **No** | **Field-level** |
 
-MARZ uses OS-level file change detection (`WatchService` — inotify on Linux, kqueue on macOS) combined with a reverse index that maps config keys directly to in-memory `AtomicReference` locations. When a config file changes, only the specific fields bound to changed keys are updated. Everything else is untouched.
+MARZ uses OS-level file change detection (`WatchService` — inotify on Linux, kqueue on macOS) combined with an index from config keys to the fields that use them. When a config file changes, MARZ reads and parses the whole file, compares it with the last accepted version, and writes only the fields bound to keys that changed **in that file**. The same key in another file is a separate setting.
 
-**Read path cost:** ~5ns (volatile read). Zero IO. Zero network calls.
+**Read path:** your code reads a plain `volatile` field. No IO, no network call, no lookup.
 
 ## Quick Start (5 minutes)
 
@@ -68,40 +68,58 @@ public class CheckoutService {
 
 ### 4. Run your app and change the YAML
 
-Edit `config/marz.yml` while your app is running. The field value updates within milliseconds — no restart, no refresh endpoint, no downtime.
+Edit `config/marz.yml` while your app is running. The field value updates after a 50 ms debounce plus the time the operating system takes to report the change — no restart, no refresh endpoint, no downtime. On Linux that is normally well under a second; Java [leaves the timing to the platform](https://docs.oracle.com/en/java/javase/17/docs/api/java.base/java/nio/file/WatchService.html), and macOS can take several seconds.
 
 ## Architecture: Event-Driven Targeted Swap
 
-MARZ does **not** poll your config files on a timer. Instead:
+MARZ reacts to file events, with a periodic checksum as a backup:
 
 ```
-Config File Changes
+Config file changes
         │
         ▼
-WatchService (OS kernel: inotify/kqueue)
-        │  ← BLOCKS until file actually changes. Zero CPU when idle.
-        ▼
-Read file → Diff against cached state
-        │
-        ▼
-Reverse Index lookup (key → List<FieldBinding>)
-        │  ← Only changed keys are looked up. O(1).
-        ▼
-AtomicReference.set(newValue)
-        │  ← Only affected fields are touched.
-        ▼
+WatchService (OS events: inotify/kqueue)      Backup checksum every 60s
+        │                                              │
+        └──────────────────────┬───────────────────────┘
+                               ▼
+Read and parse the whole file ── not valid? ──► keep the last accepted settings, retry
+                               │
+                               ▼
+Compare with the last accepted settings
+                               │
+                               ▼
+For each changed key: fields bound to this file and key
+                               │
+                               ▼
+Convert the value, write the volatile field
+                               │
+                               ▼
 MarzEvent published (Spring ApplicationEvent)
 ```
 
-If your YAML has 200 keys and you change 1, only that 1 key's bound fields are swapped. The other 199 are never read, parsed, or touched.
+If your YAML has 200 keys and you change 1, all 200 are read, parsed and compared, but only the fields bound to that 1 key are written.
 
-### IO Profile
+### What it costs
 
-| Scenario | IO | CPU |
-|----------|-----|-----|
-| File source, nothing changes | **Zero** | **Zero** (blocked on `WatchService.take()`) |
-| File source, 1 key changes | 1 file read (~0.1ms) | ~0.5ms |
-| App reads `@Marz` field | **Zero** | **~5ns** (volatile read) |
+| Scenario | Work |
+|----------|------|
+| Your code reads a `@Marz` field | One `volatile` read |
+| File source, nothing changes | A blocked watcher thread, plus one file read and checksum every 60s (30s when the file system cannot be watched) |
+| File source, any change | One or two reads and one parse of the whole file, then one field write per binding of each changed key |
+| HTTP source | One conditional request per poll (`marz.safety-net-interval-ms`) |
+
+We have not published benchmarks yet. Measure with your own file sizes and platform before relying on a latency figure.
+
+### When a document cannot be used
+
+| The source is… | What happens |
+|----------------|--------------|
+| Missing, unreadable, or an HTTP error | Every field keeps its value. MARZ keeps retrying. |
+| Malformed, or its root is not a map | Every field keeps its value. The log names the position of the error, not the content. |
+| Blank, after it had settings | Every field keeps its value, because a blank file is usually one that is still being written. |
+| Valid, without a key it used to have | That key is removed: see [removed keys](#default-values--removed-keys). |
+
+To remove every setting on purpose, use `{}`, or a file that contains only a comment.
 
 ### Tiered Source Resolution
 
@@ -110,11 +128,10 @@ MARZ automatically selects the best change detection strategy for your environme
 | Mode | Detection | When |
 |------|-----------|------|
 | **A: WatchService** | OS inotify/kqueue | Local files, Docker volumes, K8s ConfigMaps |
-| **B: Platform Push** | WebSocket | `source="platform://marz"` (commercial) |
-| **C: Platform Promoted** | WebSocket (upgraded) | NFS/network FS + platform connected |
-| **D: CRC32 Poll** | Periodic checksum | Last resort (no WatchService, no platform) |
+| **B: Platform Push** | WebSocket | `source="platform://marz"` (experimental) |
+| **C: CRC32 Poll** | Periodic checksum | Every 30s, when the file system cannot be watched |
 
-No configuration needed — `SourceStrategyResolver` probes the filesystem at startup and picks the optimal mode.
+`SourceStrategyResolver` picks the mode at startup. In a writable directory it creates and deletes a small temp file to test whether events arrive. In a read-only directory or a ConfigMap mount it only registers the watch, and the 60s checksum remains as the backup.
 
 ## Annotation Reference
 
@@ -122,15 +139,15 @@ No configuration needed — `SourceStrategyResolver` probes the filesystem at st
 @Marz(
     key = "feature.dark-mode.enabled",      // Required: config key to resolve
     source = "file://config/marz.yml",      // Config source URI (default: platform://marz)
-    safetyNetInterval = 60000,              // Safety-net CRC32 check interval in ms (default: 60000)
-    defaultValue = "false",                 // Fallback when source is unreachable
+    defaultValue = "false",                 // Fallback when the source or key is missing
     type = MarzType.INFERRED,               // Type coercion (auto-detected from field)
     description = "Enable dark mode",        // Human-readable label for dashboard
-    requiresApproval = false,               // Require approval workflow via platform
-    sensitive = false                       // Mask value in logs and dashboard
+    sensitive = false                       // Mask value in logs, events and platform reports
 )
 private volatile boolean darkModeEnabled;   // Fields MUST be volatile
 ```
+
+Two more attributes are declared but have **no effect yet**: `safetyNetInterval` does not change how often a source is read, and `requiresApproval` does not block or delay any change.
 
 ### Supported Types
 
@@ -156,7 +173,9 @@ private volatile boolean darkModeEnabled;   // Fields MUST be volatile
 | Key present in source | The source value is applied (and coerced to the field type). |
 | Key missing at startup / source unreachable | The field takes `defaultValue` (if declared), else its field initializer. |
 | Key **removed** from the source at runtime | If `defaultValue` is declared, the field **reverts to it**; otherwise the field **retains its current value**. A removed key never writes `null` to a primitive field. |
-| Value can't be coerced (e.g. `"abc"` for an `int`) | That key is skipped (a failure `MarzEvent` is published) and retried on the next change — other keys in the same update still apply. |
+| Value can't be converted (e.g. `"abc"` for an `int`) | The field keeps its value, a failure `MarzEvent` is published, and the key is retried — other keys in the same update still apply. |
+
+MARZ reads your config files and does not change them. To let it add missing keys with their `defaultValue` at startup, set `marz.write-back-enabled: true`. Rewriting a YAML file loses its comments, and sensitive settings are never written.
 
 ## Common Pitfalls
 
@@ -165,11 +184,16 @@ private volatile boolean darkModeEnabled;   // Fields MUST be volatile
 | **Forgetting `volatile`** | App fails fast at startup with `IllegalStateException` | Every `@Marz` field **must** be declared `volatile` (`private volatile` is the convention). This is enforced — the JMM can't guarantee cross-thread visibility of a background write without it. Only `volatile` is required; the field may use any access modifier. |
 | **AOP-proxied beans** (`@Transactional`, `@Cacheable`, `@Async`) | Fully supported | MARZ unwraps the proxy and binds the **target** instance, so initial values apply and swaps are visible through proxied methods. No action needed. |
 | **Non-singleton scope** (`prototype`, `request`, `session`) | App fails fast with an actionable message | `@Marz` is supported on **singleton** beans only in this release. Move the field to a singleton, or make the bean a singleton. Support for other scopes (via weak references, so short-lived instances aren't pinned) is planned for a future release. |
+| **Copying a value in a constructor or `@PostConstruct`** | The copy holds the field initializer and never changes | MARZ sets the first value *after* initialization callbacks. Read the field where you use it. A component that copied its settings at startup, such as a connection pool, needs its own code to reconfigure itself, for example in a `MarzEvent` listener. |
+| **Reading a field twice in one operation** | The value can change between the two reads | Copy it to a local variable at the start of the operation, and check its range there. |
+| **Related settings** | Fields are updated one at a time, so a request can see a new value next to an old one | Put settings that must agree in one JSON value bound to one field. |
 | **Kubernetes `subPath` ConfigMap mounts** | The file never updates (a Kubernetes limitation, not MARZ) | Mount the ConfigMap as a **directory** (no `subPath`). See [Running on Kubernetes](#running-on-kubernetes). |
 
 ## Running on Kubernetes
 
-MARZ detects Kubernetes ConfigMap updates **without a restart**. ConfigMap volumes update by atomically swapping a `..data` directory symlink rather than rewriting the file in place; MARZ detects that swap and re-reads through the symlink, so changes apply within the debounce window — not on the 60s safety-net poll.
+MARZ detects Kubernetes ConfigMap updates **without a restart**. ConfigMap volumes update by atomically swapping a `..data` directory symlink rather than rewriting the file in place; MARZ watches for that swap and re-reads through the symlink, also on the read-only mount that Kubernetes provides. A 60s checksum is the backup.
+
+This covers detection **inside the pod**. Kubernetes itself takes time to update the mounted files after you change the ConfigMap, [up to the kubelet sync period plus its cache delay](https://kubernetes.io/docs/concepts/configuration/configmap/#mounted-configmaps-are-updated-automatically), which is often a minute or more.
 
 ```yaml
 # Deployment — mount the ConfigMap as a DIRECTORY (not subPath)
@@ -194,11 +218,17 @@ private volatile boolean newCheckoutEnabled = false;
 ```java
 @EventListener
 public void onConfigChange(MarzEvent event) {
-    log.info("{}: {} → {}", event.getKey(), event.getOldValue(), event.getNewValue());
+    if (event.isFailure()) {
+        log.warn("{} from {} was rejected", event.getKey(), event.getConfigSource());
+    } else {
+        log.info("{} from {} changed", event.getKey(), event.getConfigSource());
+    }
 }
 ```
 
-`MarzEvent` fires **after** the `AtomicReference` is updated, so listeners always see the new state.
+A change event fires **after** the field holds the new value. If the value cannot be converted or written, you get a failure event instead and the field keeps its old value. An exception in your listener is logged and does not undo the change.
+
+For `sensitive = true`, `getOldValue()` and `getNewValue()` return `***`. A listener that needs the real value calls `getUnmaskedNewValue()`; do not log the result. Masking guards against accidents. Keep secrets in a secrets manager.
 
 ## Configuration
 
@@ -206,32 +236,46 @@ public void onConfigChange(MarzEvent event) {
 # application.yml
 marz:
   enabled: true                    # Master switch (default: true)
-  default-poll-interval: 5000      # Safety-net poll interval in ms
-  thread-pool-size: 2              # WatchService thread pool size
-  metrics-enabled: true            # Expose Micrometer metrics
+  default-source: file:///etc/myapp/config.yml   # Used by fields that do not name a source
+  safety-net-interval-ms: 60000    # How often HTTP sources are polled (file sources ignore it)
+  write-back-enabled: false        # Let MARZ change your config files (default: false)
 ```
+
+### Platform connection (experimental)
+
+The agent starts only when `marz.platform.api-key` is set. Do not use it in production yet.
+
+```yaml
+marz:
+  platform:
+    api-key: ${MARZ_API_KEY}
+    environment: production
+    override-local-sources: false  # Let the platform change fields bound to files or HTTP (default: false)
+```
+
+While connected, the agent sends the host name and IP address, the application name, the source locations, and the current values of settings that are not marked `sensitive`. The platform can change only fields declared with a platform source, unless you set `override-local-sources: true`.
 
 ## Thread Safety
 
-Every `@Marz` field is backed by an `AtomicReference`. Reads are lock-free volatile reads (~5ns). Writes use `compareAndSet` for safe concurrent updates. No `synchronized` blocks, no locks, no contention.
+Your code reads a `volatile` field, without locks. Writes come from background threads: each source processes its changes one at a time, and competing writes to one field are serialized with a lock, so the field, the event and the reported state agree. There is no transaction across fields.
 
 ## Core Components
 
 | Component | Responsibility |
 |-----------|---------------|
 | `@Marz` | Field-level annotation declaring config binding |
-| `MarzRegistry` | Reverse index: config key → `List<FieldBinding>` |
-| `FieldBinding` | Immutable record: bean + `AtomicReference` + type + key + source |
+| `MarzRegistry` | Index of settings (source + key) and the fields bound to them |
+| `FieldBinding` | Record of one bound field: bean, type, key, source, last written value |
 | `FileConfigSource` | WatchService-based file change detection + diff |
 | `TypeCoercer` | String → target type conversion with validation |
-| `MARZBeanPostProcessor` | Spring lifecycle hook that scans and registers fields |
-| `MARZAutoConfiguration` | Spring Boot auto-configuration entry point |
-| `ConfigFormatParser` | SPI for YAML, JSON, and properties file parsing |
+| `MarzBeanPostProcessor` | Spring lifecycle hook that scans and registers fields |
+| `MarzAutoConfiguration` | Spring Boot auto-configuration entry point |
+| `ConfigFormatParser` | YAML, JSON, and properties parsing |
 
 ## Requirements
 
 - Java 17+
-- Spring Boot 3.x
+- Spring Boot 3.x (Actuator is optional)
 - Spring Framework 6.x
 
 ## Building from Source
@@ -241,6 +285,8 @@ git clone https://github.com/NAMAN143-code/mymarz.git
 cd mymarz
 mvn clean install
 ```
+
+Then run the [consumer checks](consumer-checks/README.md), which use the built JAR in a separate application.
 
 ## Project Status
 

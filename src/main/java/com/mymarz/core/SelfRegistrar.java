@@ -1,11 +1,10 @@
 package com.mymarz.core;
 
+import com.mymarz.source.ConfigFileWriter;
 import com.mymarz.source.ConfigFormatParser;
 import com.mymarz.source.FileConfigSource;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
-import org.yaml.snakeyaml.DumperOptions;
-import org.yaml.snakeyaml.Yaml;
 
 import java.io.IOException;
 import java.nio.file.Files;
@@ -17,13 +16,14 @@ import java.util.stream.Collectors;
 /**
  * Self-registration: writes missing {@code @Marz} keys to their config files at startup.
  *
+ * <p><strong>Off by default.</strong> Config files are inputs, so MARZ does not change them
+ * unless the application sets {@code marz.write-back-enabled=true}.</p>
+ *
  * <p>When {@link MarzBeanPostProcessor} finds a field whose key does not exist
  * in the config source (resolved via {@code defaultValue} instead), that key is
  * recorded as "missing." After all beans are post-processed, this component
- * groups missing keys by source URI and appends them to the config files.</p>
- *
- * <p>This makes config files self-documenting — every {@code @Marz} field the
- * application uses is visible in one file without reading source code.</p>
+ * groups missing keys by source URI and adds them to the config files. Defaults of
+ * sensitive settings are never recorded.</p>
  *
  * @since 1.0.0
  */
@@ -32,6 +32,18 @@ public class SelfRegistrar {
     private static final Logger log = LoggerFactory.getLogger(SelfRegistrar.class);
 
     private final Queue<MissingKey> missingKeys = new ConcurrentLinkedQueue<>();
+    private final ConfigFileWriter writer = new ConfigFileWriter();
+    private final boolean writeBackEnabled;
+
+    /** Create a registrar that never changes a config file. */
+    public SelfRegistrar() {
+        this(false);
+    }
+
+    /** @param writeBackEnabled whether the application has allowed MARZ to change its config files */
+    public SelfRegistrar(boolean writeBackEnabled) {
+        this.writeBackEnabled = writeBackEnabled;
+    }
 
     /**
      * Record a key that was not found in the config source.
@@ -41,7 +53,7 @@ public class SelfRegistrar {
     }
 
     /**
-     * Write all missing keys to their respective config files.
+     * Write all missing keys to their respective config files, if write-back is enabled.
      * Called by SmartLifecycle after BPP scanning completes.
      */
     public void writeAll() {
@@ -50,9 +62,15 @@ public class SelfRegistrar {
             return;
         }
 
-        // Group by source URI
+        if (!writeBackEnabled) {
+            log.info("{} @Marz key(s) are missing from their source and use the declared default: {}",
+                    missingKeys.size(), missingKeys.stream().map(MissingKey::key).distinct().toList());
+            return;
+        }
+
+        // Group by source, so that two spellings of one file are written together
         Map<String, List<MissingKey>> bySource = missingKeys.stream()
-                .collect(Collectors.groupingBy(MissingKey::sourceUri));
+                .collect(Collectors.groupingBy(mk -> SourceIds.canonical(mk.sourceUri())));
 
         for (var entry : bySource.entrySet()) {
             String sourceUri = entry.getKey();
@@ -62,7 +80,7 @@ public class SelfRegistrar {
                 writeToSource(sourceUri, keys);
             } catch (Exception e) {
                 log.warn("Self-registration: failed to write {} missing key(s) to '{}': {}",
-                        keys.size(), sourceUri, e.getMessage());
+                        keys.size(), Redaction.uri(sourceUri), e.getMessage());
             }
         }
     }
@@ -79,7 +97,7 @@ public class SelfRegistrar {
                     writeToFile(sourceUri, keys);
                 }
             }
-            case "http", "https" -> log.debug("Self-registration: skipping HTTP source '{}' (not a file)", sourceUri);
+            case "http", "https" -> log.debug("Self-registration: skipping HTTP source '{}' (not a file)", Redaction.uri(sourceUri));
             case "platform" -> log.debug("Self-registration: skipping platform source '{}'", sourceUri);
             default -> log.debug("Self-registration: skipping unsupported source '{}'", sourceUri);
         }
@@ -95,128 +113,17 @@ public class SelfRegistrar {
             return;
         }
 
-        // Determine format from file extension
-        String fileName = filePath.getFileName().toString().toLowerCase();
-
-        if (fileName.endsWith(".yml") || fileName.endsWith(".yaml")) {
-            appendYaml(filePath, keys);
-        } else if (fileName.endsWith(".properties")) {
-            appendProperties(filePath, keys);
-        } else if (fileName.endsWith(".json")) {
-            log.info("Self-registration: JSON file '{}' — {} missing key(s) not auto-appended. " +
-                    "JSON structure preservation requires manual configuration.", filePath, keys.size());
-        } else {
-            // Default to properties format
-            appendProperties(filePath, keys);
-        }
-    }
-
-    private void appendYaml(Path filePath, List<MissingKey> keys) throws IOException {
-        // Read existing YAML content (if file exists)
-        Map<String, Object> existing;
-        if (Files.exists(filePath)) {
-            String content = Files.readString(filePath);
-            Yaml yaml = new Yaml();
-            existing = yaml.load(content);
-            if (existing == null) existing = new LinkedHashMap<>();
-        } else {
-            existing = new LinkedHashMap<>();
-            Files.createDirectories(filePath.getParent());
-        }
-
-        // Add missing keys (only if truly missing)
-        int added = 0;
-        ConfigFormatParser parser = new ConfigFormatParser();
-        Map<String, String> flatExisting = parser.parse(
-                Files.exists(filePath) ? Files.readString(filePath) : "", filePath.toString());
-
+        Map<String, String> existing = Files.exists(filePath)
+                ? new ConfigFormatParser().parseStrict(Files.readString(filePath), filePath.toString())
+                : Map.of();
+        Map<String, String> missing = new LinkedHashMap<>();
         for (MissingKey mk : keys) {
-            if (!flatExisting.containsKey(mk.key())) {
-                setNestedValue(existing, mk.key(), mk.defaultValue());
-                added++;
-            }
+            if (!existing.containsKey(mk.key())) missing.putIfAbsent(mk.key(), mk.defaultValue());
         }
-
-        if (added == 0) {
-            log.debug("Self-registration: all keys already present in '{}'", filePath);
-            return;
+        int added = writer.write(filePath, missing);
+        if (added > 0) {
+            log.info("Self-registration: wrote {} missing key(s) to '{}'", added, filePath);
         }
-
-        // Write back
-        DumperOptions opts = new DumperOptions();
-        opts.setDefaultFlowStyle(DumperOptions.FlowStyle.BLOCK);
-        opts.setPrettyFlow(true);
-        opts.setDefaultScalarStyle(DumperOptions.ScalarStyle.PLAIN);
-        Yaml yaml = new Yaml(opts);
-        Files.writeString(filePath, yaml.dump(existing));
-
-        log.info("Self-registration: wrote {} missing key(s) to '{}'", added, filePath);
-    }
-
-    private void appendProperties(Path filePath, List<MissingKey> keys) throws IOException {
-        // Read existing properties
-        Set<String> existingKeys = new HashSet<>();
-        if (Files.exists(filePath)) {
-            Properties props = new Properties();
-            try (var reader = Files.newBufferedReader(filePath)) {
-                props.load(reader);
-            }
-            existingKeys.addAll(props.stringPropertyNames());
-        } else {
-            Files.createDirectories(filePath.getParent());
-        }
-
-        // Append missing keys
-        StringBuilder sb = new StringBuilder();
-        int added = 0;
-        for (MissingKey mk : keys) {
-            if (!existingKeys.contains(mk.key())) {
-                sb.append(mk.key()).append("=").append(mk.defaultValue() != null ? mk.defaultValue() : "").append("\n");
-                added++;
-            }
-        }
-
-        if (added == 0) {
-            log.debug("Self-registration: all keys already present in '{}'", filePath);
-            return;
-        }
-
-        // Append separator + new keys
-        if (Files.exists(filePath)) {
-            String existing = Files.readString(filePath);
-            if (!existing.endsWith("\n")) sb.insert(0, "\n");
-            sb.insert(0, "\n# Self-registered @Marz defaults\n");
-            Files.writeString(filePath, existing + sb);
-        } else {
-            sb.insert(0, "# Self-registered @Marz defaults\n");
-            Files.writeString(filePath, sb.toString());
-        }
-
-        log.info("Self-registration: wrote {} missing key(s) to '{}'", added, filePath);
-    }
-
-    /**
-     * Set a nested value in a YAML map using dot-notation key.
-     * e.g., "feature.checkout.enabled" → {feature: {checkout: {enabled: value}}}
-     */
-    @SuppressWarnings("unchecked")
-    private void setNestedValue(Map<String, Object> map, String dotKey, String value) {
-        String[] parts = dotKey.split("\\.");
-        Map<String, Object> current = map;
-
-        for (int i = 0; i < parts.length - 1; i++) {
-            Object child = current.get(parts[i]);
-            if (child instanceof Map) {
-                current = (Map<String, Object>) child;
-            } else {
-                Map<String, Object> newMap = new LinkedHashMap<>();
-                current.put(parts[i], newMap);
-                current = newMap;
-            }
-        }
-
-        // Only set if not already present
-        current.putIfAbsent(parts[parts.length - 1], value);
     }
 
     private boolean isClasspathInJar(String sourceUri) {
