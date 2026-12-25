@@ -7,6 +7,8 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.springframework.context.ApplicationEventPublisher;
 
 import javax.crypto.Mac;
@@ -211,6 +213,40 @@ class ConfigUpdateHandlerTest {
         assertThat(Files.readString(file))
                 .startsWith("{").contains("\"limit\" : 1", "\"token\" : \"old\"")
                 .doesNotContain("new-secret", "not-a-number");
+    }
+
+    private void bind(String name, boolean sensitive, String declaredSource, Path file) throws Exception {
+        LocalSettings bean = new LocalSettings();
+        Field field = LocalSettings.class.getDeclaredField(name);
+        field.setAccessible(true);
+        registry.register(name, new FieldBinding(bean, "LocalSettings", name, field,
+                new AtomicReference<>(field.get(bean)), field.getType(), name, declaredSource, sensitive, "", "file:" + file));
+    }
+
+    @ParameterizedTest(name = "sensitive field first: {0}, through a link: {1}, in the same file: {2}")
+    @CsvSource({"true,false,true", "false,false,true", "true,true,true", "false,true,true",
+            "true,false,false", "false,false,false"})
+    @DisplayName("a value is not saved when a field the platform may not change marks it sensitive in that file")
+    void sensitiveLocalBinding(boolean sensitiveFirst, boolean link, boolean sameFile, @TempDir Path dir) throws Exception {
+        Path file = Files.writeString(dir.resolve("a.yml"), "keep: 1\n");
+        Path path = link ? Files.createSymbolicLink(dir.resolve("link.yml"), file) : file;
+        Path careful = sameFile ? file : Files.writeString(dir.resolve("b.yml"), "keep: 1\n");
+        if (sensitiveFirst) bind("token", true, "file://" + careful, careful);
+        bind("token", false, "platform://marz", path);
+        if (!sensitiveFirst) bind("token", true, "file://" + careful, careful);
+        bind("flag", false, "platform://marz", path);
+        ConfigUpdateHandler persisting = new ConfigUpdateHandler(registry, agent, API_KEY, "i", false, true);
+
+        assertThat(persisting.onMessage(sync("{\"token\":\"new-secret\",\"flag\":\"true\"}"))).doesNotContain("NACK");
+
+        // Both values go into one write, so the file is final once it has the other one.
+        await().untilAsserted(() -> assertThat(Files.readString(file)).contains("flag: true"));
+        if (sameFile) {
+            assertThat(file).hasContent("keep: 1\nflag: true");
+        } else {
+            assertThat(Files.readString(file)).contains("token: new-secret");
+            assertThat(careful).hasContent("keep: 1");
+        }
     }
 
     @Test

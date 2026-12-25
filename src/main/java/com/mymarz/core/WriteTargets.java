@@ -1,6 +1,7 @@
 package com.mymarz.core;
 
 import com.mymarz.source.ConfigFileWriter;
+import com.mymarz.source.FileConfigSource;
 import org.springframework.util.FileSystemUtils;
 
 import java.io.IOException;
@@ -10,14 +11,29 @@ import java.text.Normalizer;
 import java.util.Locale;
 
 /**
- * Tells whether two paths lead to the same config file, also when that file does not exist yet.
+ * Decides what may be written back to a config file.
  *
- * <p>Unlike {@link SourceIds}, which identifies what is watched, this follows links, because a
- * write updates the file behind a link.</p>
+ * <p>Two paths can lead to the same file, also when that file does not exist yet. Unlike
+ * {@link SourceIds}, which identifies what is watched, this follows links, because a write
+ * updates the file behind a link.</p>
+ *
+ * @since 0.1.3
  */
-final class WriteTargets {
+public final class WriteTargets {
 
     private WriteTargets() {}
+
+    /**
+     * @param registry the fields to check, whether or not they take part in the write
+     * @param key      the config key
+     * @param file     the config file that would be written
+     * @return whether any registered field reads this key from this file and is sensitive
+     */
+    public static boolean isSensitive(MarzRegistry registry, String key, Path file) {
+        return registry.getBindings(key).stream()
+                .anyMatch(b -> b.sensitive() && b.sourceId().startsWith("file:")
+                        && isSame(FileConfigSource.resolveFilePath(b.sourceId()), file));
+    }
 
     /** @return whether a write to either path changes the same file; true when that cannot be determined */
     static boolean isSame(Path a, Path b) {
