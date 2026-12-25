@@ -1,12 +1,20 @@
 package com.mymarz.core;
 
+import ch.qos.logback.classic.Level;
+import ch.qos.logback.classic.Logger;
 import com.mymarz.type.TypeCoercer;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
+import org.junit.jupiter.params.provider.ValueSource;
+import org.slf4j.LoggerFactory;
 import org.springframework.boot.test.system.CapturedOutput;
 import org.springframework.boot.test.system.OutputCaptureExtension;
 
+import java.io.PrintWriter;
+import java.io.StringWriter;
 import java.lang.reflect.Field;
 import java.util.List;
 import java.util.Map;
@@ -119,6 +127,88 @@ class ApplyOutcomeTest {
         assertThat(events.get(0).getNewValue()).isEqualTo("***");
         assertThat(events.get(0).getUnmaskedNewValue()).isEqualTo(918273);
         assertThat(output.getAll()).contains("changed [k] *** -> ***").doesNotContain("918273");
+    }
+
+    @ParameterizedTest(name = "sensitive field first: {0}")
+    @ValueSource(booleans = {true, false})
+    @DisplayName("a setting shared with a sensitive field stays masked through a change and repeated failures")
+    void sharedSensitiveSetting(boolean sensitiveFirst, CapturedOutput output) throws Exception {
+        String other = "file:///other.yml";
+        Holder first = new Holder();
+        Holder second = new Holder();
+        Holder independent = new Holder();
+        Logger logger = (Logger) LoggerFactory.getLogger(MarzRegistry.class);
+        Level previous = logger.getLevel();
+        logger.setLevel(Level.DEBUG);
+        try {
+            bindCount(first, 64820001, SOURCE, sensitiveFirst);
+            bindCount(second, 64820001, SOURCE, !sensitiveFirst);
+            bindCount(independent, 11, other, false);
+
+            assertThat(registry.onSourceChange(SOURCE, Map.of("k", "64820002"))).isEmpty();
+            assertThat(registry.onSourceChange(SOURCE, Map.of("k", SECRET))).containsExactly("k");
+            assertThat(registry.onSourceChange(SOURCE, Map.of("k", SECRET))).containsExactly("k");
+            assertThat(registry.onSourceChange(other, Map.of("k", "12"))).isEmpty();
+        } finally {
+            logger.setLevel(previous);
+        }
+
+        assertThat(List.of(first.count, second.count, independent.count)).containsExactly(64820002, 64820002, 12);
+        assertThat(events).hasSize(7);
+        assertThat(events.subList(0, 2)).noneMatch(MarzEvent::isFailure).allSatisfy(e -> {
+            assertThat(e.getOldValue()).isEqualTo("***");
+            assertThat(e.getNewValue()).isEqualTo("***");
+            assertThat(e.getUnmaskedOldValue()).isEqualTo(64820001);
+            assertThat(e.getUnmaskedNewValue()).isEqualTo(64820002);
+        });
+        assertThat(events.subList(2, 6)).allMatch(MarzEvent::isFailure).allSatisfy(e -> {
+            assertThat(e.getNewValue()).isEqualTo("***");
+            assertThat(e.getUnmaskedNewValue()).isEqualTo(SECRET);
+            StringWriter rendered = new StringWriter();
+            e.getFailure().printStackTrace(new PrintWriter(rendered, true));
+            assertThat(rendered.toString()).contains("could not be applied").doesNotContain(SECRET, "6482000");
+        });
+        assertThat(events.subList(0, 6)).allMatch(MarzEvent::isSensitive)
+                .allSatisfy(e -> assertThat(e.toString()).contains("***").doesNotContain(SECRET, "6482000"));
+
+        MarzEvent ordinary = events.get(6);
+        assertThat(ordinary.isSensitive()).isFalse();
+        assertThat(ordinary.getOldValue()).isEqualTo(11);
+        assertThat(ordinary.getNewValue()).isEqualTo(12);
+
+        Map<MarzRegistry.SettingId, MarzRegistry.FieldStateSnapshot> snapshots = registry.getSettingSnapshots();
+        MarzRegistry.FieldStateSnapshot shared = snapshots.get(new MarzRegistry.SettingId(SourceIds.canonical(SOURCE), "k"));
+        assertThat(shared.sensitive()).isTrue();
+        assertThat(shared.value()).isEqualTo(64820002);
+        assertThat(snapshots.get(new MarzRegistry.SettingId(SourceIds.canonical(other), "k")).sensitive()).isFalse();
+
+        assertThat(output.getAll())
+                .contains("changed [k] *** -> ***", "changed [k] 11 -> 12", "could not apply key 'k'",
+                        "still failing on Holder.count: TYPE_MISMATCH")
+                .doesNotContain(SECRET, "6482000");
+    }
+
+    private void bindCount(Holder target, int value, String source, boolean sensitive) throws Exception {
+        target.count = value;
+        registry.register("k", new FieldBinding(target, "Holder", "count", Holder.class.getDeclaredField("count"),
+                new AtomicReference<>(value), int.class, "k", source, sensitive));
+    }
+
+    @ParameterizedTest
+    @CsvSource({
+            "http://user-marker:pass/marker@host/c, http://***", // an unescaped '/' ends the authority early
+            "http://user-marker:pass?marker@host/c, http://***",
+            "http://user-marker:pass#marker@host/c, http://***",
+            "https:/user-marker:marker@host/c, https:***",
+            "HTTPS:user-marker:marker@host/c, HTTPS:***",
+            "platform://user-marker:marker@marz?marker=marker, platform://marz?***",
+            "platform://marz, platform://marz",
+            "http://u:p@[::1]:8080/c?q=1, http://[::1]:8080/c?***",
+            "http://my_host:/c, http://my_host:/c",
+    })
+    @DisplayName("a malformed network URI is shown without the parts that may be credentials")
+    void malformedUriRedaction(String uri, String shown) {
+        assertThat(Redaction.uri(uri)).isEqualTo(shown);
     }
 
     @Test

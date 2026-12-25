@@ -7,7 +7,12 @@ import com.mymarz.type.TypeCoercer;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.extension.ExtendWith;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
+import org.springframework.boot.test.system.CapturedOutput;
+import org.springframework.boot.test.system.OutputCaptureExtension;
 
 import java.lang.reflect.Field;
 import java.nio.file.Files;
@@ -21,6 +26,7 @@ import java.util.concurrent.atomic.AtomicReference;
 import static org.assertj.core.api.Assertions.assertThat;
 
 /** A setting is owned by its source and its key; a source never changes another source's setting. */
+@ExtendWith(OutputCaptureExtension.class)
 class SourceOwnershipTest {
 
     static class Holder {
@@ -109,6 +115,19 @@ class SourceOwnershipTest {
         registry.onSourceChange("file:///etc/a.yml", Map.of("limit", "77"));
 
         assertThat(events).hasSize(2).allMatch(MarzEvent::isSensitive);
+        assertThat(registry.getStateSnapshot().get("limit").sensitive()).isTrue();
+    }
+
+    @ParameterizedTest(name = "sensitive field first: {0}")
+    @ValueSource(booleans = {true, false})
+    @DisplayName("registration never logs an initial value, whichever field of a shared setting comes first")
+    void registrationLogsNoValue(boolean sensitiveFirst, CapturedOutput output) throws Exception {
+        String source = "file:///etc/a.yml";
+        bind(73519001, source, source, sensitiveFirst);
+        bind(73519001, source, source, !sensitiveFirst);
+
+        assertThat(output.getAll().split("Registered @Marz field: Holder.limit key='limit'", -1)).hasSize(3);
+        assertThat(output.getAll()).doesNotContain("73519001");
         assertThat(registry.getStateSnapshot().get("limit").sensitive()).isTrue();
     }
 
