@@ -4,6 +4,7 @@ import com.mymarz.core.ApplyFailure;
 import com.mymarz.core.FieldBinding;
 import com.mymarz.core.MarzRegistry;
 import com.mymarz.core.Redaction;
+import com.mymarz.core.WriteTargets;
 import com.mymarz.source.ConfigFileWriter;
 import com.mymarz.source.FileConfigSource;
 import org.slf4j.Logger;
@@ -217,7 +218,10 @@ public class ConfigUpdateHandler implements PlatformMessageHandler {
         Path file = FileConfigSource.resolveFilePath(sourceId);
         try {
             if (!Files.exists(file) || !Files.isWritable(file)) return;
-            int written = writer.write(file, values);
+            // A field that the platform may not change can still make the setting sensitive.
+            Map<String, String> writable = new LinkedHashMap<>(values);
+            writable.keySet().removeIf(key -> WriteTargets.isSensitive(registry, key, file));
+            int written = writer.write(file, writable);
             log.debug("Cold path: wrote {} key(s) to {}", written, file);
         } catch (Exception e) {
             log.warn("Cold path write failed for {}: {}", file, Redaction.cause(e));

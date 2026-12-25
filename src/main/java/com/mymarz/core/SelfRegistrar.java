@@ -147,12 +147,9 @@ public class SelfRegistrar {
         }
     }
 
-    /** @return whether any registered field reads this key from this file and is sensitive */
     private boolean isSensitive(String key, Path file) {
         MarzRegistry bindings = registry;
-        return bindings != null && bindings.getBindings(key).stream()
-                .anyMatch(b -> b.sensitive() && b.sourceId().startsWith("file:")
-                        && WriteTargets.isSame(FileConfigSource.resolveFilePath(b.sourceId()), file));
+        return bindings != null && WriteTargets.isSensitive(bindings, key, file);
     }
 
     private boolean isClasspathFile(String sourceUri) {
