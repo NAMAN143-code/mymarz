@@ -65,7 +65,7 @@ public final class ConfigFileWriter {
     }
 
     private int update(Path file, Map<String, String> changes, boolean onlyMissing) throws IOException {
-        Path target = destination(file);
+        Path target = resolve(file.toAbsolutePath(), MAX_LINKS);
         String name = file.toString();
         String before = Files.exists(target) ? Files.readString(target) : "";
 
@@ -97,16 +97,24 @@ public final class ConfigFileWriter {
     /**
      * The file that a write to the given path creates or replaces: the one a link points to,
      * not the link itself. Links are followed even when the file does not exist yet, so
-     * different links to one missing file have the same destination.
+     * different links to one missing file have the same destination. A write is refused when a
+     * link cannot be resolved, for example because it leads back to itself.
      *
      * @param file the config file
      * @return its absolute path without links, as far as they can be resolved
      */
     public static Path destination(Path file) {
-        return destination(file.toAbsolutePath(), MAX_LINKS);
+        Path path = file.toAbsolutePath();
+        try {
+            return resolve(path, MAX_LINKS);
+        } catch (IOException e) {
+            Path parent = path.getParent();
+            return parent == null ? path : destination(parent).resolve(path.getFileName()).normalize();
+        }
     }
 
-    private static Path destination(Path file, int linksLeft) {
+    /** @throws IOException if a link in the path cannot be resolved, so that a write could replace it */
+    private static Path resolve(Path file, int linksLeft) throws IOException {
         try {
             return file.toRealPath();
         } catch (IOException e) {
@@ -114,13 +122,10 @@ public final class ConfigFileWriter {
         }
         Path parent = file.getParent();
         if (parent == null) return file;
-        Path path = destination(parent, linksLeft).resolve(file.getFileName()).normalize();
-        if (linksLeft == 0 || !Files.isSymbolicLink(path)) return path;
-        try {
-            return destination(path.resolveSibling(Files.readSymbolicLink(path)), linksLeft - 1);
-        } catch (IOException e) {
-            return path;
-        }
+        Path path = resolve(parent, linksLeft).resolve(file.getFileName()).normalize();
+        if (!Files.isSymbolicLink(path)) return path;
+        if (linksLeft == 0) throw new IOException("the path has a link cycle or too many links");
+        return resolve(path.resolveSibling(Files.readSymbolicLink(path)), linksLeft - 1);
     }
 
     private Map<String, String> parse(String content, String name) throws IOException {

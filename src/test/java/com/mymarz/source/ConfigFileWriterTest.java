@@ -3,11 +3,14 @@ package com.mymarz.source;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.attribute.PosixFilePermissions;
+import java.util.HashMap;
 import java.util.Map;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -135,5 +138,33 @@ class ConfigFileWriterTest {
         Path a = Files.createSymbolicLink(dir.resolve("a.yml"), Path.of("b.yml"));
         Files.createSymbolicLink(dir.resolve("b.yml"), Path.of("a.yml"));
         assertThat(ConfigFileWriter.destination(a).getParent()).isEqualTo(dir.toRealPath());
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"cycle.yml", "self.yml", "cycle-dir/a.yml", "cycle-dir/../a.yml", "chain-0.yml"})
+    @DisplayName("a path with links that cannot be resolved is refused, and the links stay")
+    void unresolvableLinks(String path) throws IOException {
+        Files.createSymbolicLink(dir.resolve("cycle.yml"), Path.of("back.yml"));
+        Files.createSymbolicLink(dir.resolve("back.yml"), Path.of("cycle.yml"));
+        Files.createSymbolicLink(dir.resolve("self.yml"), Path.of("self.yml"));
+        Files.createSymbolicLink(dir.resolve("cycle-dir"), Path.of("cycle-dir"));
+        for (int i = 0; i < 50; i++) { // longer than any limit, and its end is missing
+            Files.createSymbolicLink(dir.resolve("chain-" + i + ".yml"), Path.of("chain-" + (i + 1) + ".yml"));
+        }
+        Map<Path, Path> before = links();
+
+        assertThatThrownBy(() -> writer.write(dir.resolve(path), Map.of("a", "1"))).isInstanceOf(IOException.class);
+        assertThatThrownBy(() -> writer.writeMissing(dir.resolve(path), Map.of("a", "1"))).isInstanceOf(IOException.class);
+
+        assertThat(links()).isEqualTo(before);
+    }
+
+    /** Every entry of the directory with its target; reading an entry that is not a link fails. */
+    private Map<Path, Path> links() throws IOException {
+        Map<Path, Path> links = new HashMap<>();
+        try (var entries = Files.list(dir)) {
+            for (Path entry : entries.toList()) links.put(entry, Files.readSymbolicLink(entry));
+        }
+        return links;
     }
 }

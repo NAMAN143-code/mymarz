@@ -86,7 +86,7 @@ public class SelfRegistrar {
             try {
                 if (!isFile(sourceUri)) return;
                 Path file = resolveFilePath(sourceUri);
-                Path known = byFile.keySet().stream().filter(p -> isSameFile(p, file)).findFirst().orElse(file);
+                Path known = byFile.keySet().stream().filter(p -> WriteTargets.isSame(p, file)).findFirst().orElse(file);
                 byFile.computeIfAbsent(known, p -> new ArrayList<>()).addAll(keys);
             } catch (Exception e) {
                 log.warn("Self-registration: skipping {} missing key(s), cannot locate '{}': {}",
@@ -152,17 +152,7 @@ public class SelfRegistrar {
         MarzRegistry bindings = registry;
         return bindings != null && bindings.getBindings(key).stream()
                 .anyMatch(b -> b.sensitive() && b.sourceId().startsWith("file:")
-                        && isSameFile(FileConfigSource.resolveFilePath(b.sourceId()), file));
-    }
-
-    /** Unlike {@link SourceIds}, this follows links: the writer updates the file behind a link. */
-    private static boolean isSameFile(Path a, Path b) {
-        try {
-            return Files.isSameFile(a, b);
-        } catch (IOException e) {
-            // At least one does not exist yet or is not accessible: compare where a write would go.
-            return ConfigFileWriter.destination(a).equals(ConfigFileWriter.destination(b));
-        }
+                        && WriteTargets.isSame(FileConfigSource.resolveFilePath(b.sourceId()), file));
     }
 
     private boolean isClasspathFile(String sourceUri) {
