@@ -16,21 +16,11 @@
         <maven.compiler.release>17</maven.compiler.release>
         <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
         <expect.actuator>false</expect.actuator>
+        <!-- What the BOM of this Spring Boot version manages. Change it together with spring-boot.version. -->
+        <expect.jackson>2.17.2</expect.jackson>
         <readonly.source/>
         <readonly.mount/>
     </properties>
-
-    <dependencyManagement>
-        <dependencies>
-            <dependency>
-                <groupId>org.springframework.boot</groupId>
-                <artifactId>spring-boot-dependencies</artifactId>
-                <version>${spring-boot.version}</version>
-                <type>pom</type>
-                <scope>import</scope>
-            </dependency>
-        </dependencies>
-    </dependencyManagement>
 
     <dependencies>
         <dependency>
@@ -63,6 +53,7 @@
                 <configuration>
                     <systemPropertyVariables>
                         <expect.actuator>${expect.actuator}</expect.actuator>
+                        <expect.jackson>${expect.jackson}</expect.jackson>
                         <readonly.source>${readonly.source}</readonly.source>
                         <readonly.mount>${readonly.mount}</readonly.mount>
                     </systemPropertyVariables>
@@ -71,7 +62,53 @@
         </plugins>
     </build>
 
+    <!-- Maven uses the first import that manages an artifact, and imports from a profile come last.
+         The two ways to manage versions are therefore two profiles, and exactly one is active. -->
     <profiles>
+        <profile>
+            <id>spring-boot-jackson</id>
+            <activation>
+                <property><name>!app.jackson.version</name></property>
+            </activation>
+            <dependencyManagement>
+                <dependencies>
+                    <dependency>
+                        <groupId>org.springframework.boot</groupId>
+                        <artifactId>spring-boot-dependencies</artifactId>
+                        <version>${spring-boot.version}</version>
+                        <type>pom</type>
+                        <scope>import</scope>
+                    </dependency>
+                </dependencies>
+            </dependencyManagement>
+        </profile>
+        <profile>
+            <id>own-jackson</id>
+            <activation>
+                <property><name>app.jackson.version</name></property>
+            </activation>
+            <properties>
+                <expect.jackson>${app.jackson.version}</expect.jackson>
+            </properties>
+            <dependencyManagement>
+                <dependencies>
+                    <dependency>
+                        <groupId>com.fasterxml.jackson</groupId>
+                        <artifactId>jackson-bom</artifactId>
+                        <version>${app.jackson.version}</version>
+                        <type>pom</type>
+                        <scope>import</scope>
+                    </dependency>
+                    <dependency>
+                        <groupId>org.springframework.boot</groupId>
+                        <artifactId>spring-boot-dependencies</artifactId>
+                        <version>${spring-boot.version}</version>
+                        <type>pom</type>
+                        <scope>import</scope>
+                    </dependency>
+                </dependencies>
+            </dependencyManagement>
+        </profile>
         <profile>
             <id>actuator</id>
             <properties>

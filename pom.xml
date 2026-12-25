@@ -54,7 +54,8 @@
 
         <!-- Parsing -->
         <snakeyaml.version>2.2</snakeyaml.version>
-        <jackson.version>2.18.9</jackson.version>
+        <!-- An LTS line. Core, Annotations and Databind follow it through the Jackson BOM. -->
+        <jackson.version>2.21.10</jackson.version>
 
         <!-- Metrics -->
         <micrometer.version>1.13.4</micrometer.version>
@@ -71,6 +72,14 @@
 
     <dependencyManagement>
         <dependencies>
+            <!-- Before the Spring Boot BOM: Maven uses the first import that manages an artifact. -->
+            <dependency>
+                <groupId>com.fasterxml.jackson</groupId>
+                <artifactId>jackson-bom</artifactId>
+                <version>${jackson.version}</version>
+                <type>pom</type>
+                <scope>import</scope>
+            </dependency>
             <dependency>
                 <groupId>org.springframework.boot</groupId>
                 <artifactId>spring-boot-dependencies</artifactId>
@@ -115,7 +124,6 @@
         <dependency>
             <groupId>com.fasterxml.jackson.core</groupId>
             <artifactId>jackson-databind</artifactId>
-            <version>${jackson.version}</version>
         </dependency>
 
         <!-- Metrics (optional) -->
@@ -201,6 +209,9 @@
                       (e.g. building on JDK 24 while targeting Java 17).
                     -->
                     <argLine>@{argLine} -Dnet.bytebuddy.experimental=true</argLine>
+                    <systemPropertyVariables>
+                        <expect.jackson>${jackson.version}</expect.jackson>
+                    </systemPropertyVariables>
                 </configuration>
             </plugin>
             <plugin>

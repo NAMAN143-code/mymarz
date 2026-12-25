@@ -304,6 +304,44 @@ Your code reads a `volatile` field, without locks. Writes come from background t
 - Java 17+
 - Spring Boot 3.x (Actuator is optional)
 - Spring Framework 6.x
+- Jackson 2.x, see below
+
+### Jackson version
+
+The starter is built and tested with Jackson 2.21.10. 2.21 is a long-term support line, [open until at least January 2028](https://github.com/FasterXML/jackson/wiki/Jackson-Releases).
+
+**Your application decides which version it uses.** A BOM in your build overrides the version the starter declares, in either direction and without a warning. Spring Boot 3.3.5 manages Jackson 2.17.2, so an application on its BOM gets 2.17.2. The starter works with it, and CI runs the consumer checks with both versions, but the 2.17 line is closed and no longer gets security fixes.
+
+To use a supported version, set it for all Jackson modules together. With `spring-boot-starter-parent` as the parent:
+
+```xml
+<properties>
+    <jackson-bom.version>2.21.10</jackson-bom.version>
+</properties>
+```
+
+If you import `spring-boot-dependencies` instead, that property has no effect. Import the Jackson BOM **before** it, because Maven uses the first import that manages an artifact:
+
+```xml
+<dependencyManagement>
+    <dependencies>
+        <dependency>
+            <groupId>com.fasterxml.jackson</groupId>
+            <artifactId>jackson-bom</artifactId>
+            <version>2.21.10</version>
+            <type>pom</type>
+            <scope>import</scope>
+        </dependency>
+        <!-- spring-boot-dependencies goes here -->
+    </dependencies>
+</dependencyManagement>
+```
+
+Do not set a version on `jackson-databind` alone: Core and Annotations would stay on the version of the other BOM. Databind and Core must have the same version. Annotations has had no patch releases since 2.20, so Annotations 2.21 is the right one for 2.21.10. To see what your application uses:
+
+```bash
+mvn dependency:tree -Dincludes="com.fasterxml.jackson*"
+```
 
 ## Building from Source
 
