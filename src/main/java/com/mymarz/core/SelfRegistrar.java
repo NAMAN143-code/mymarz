@@ -1,7 +1,6 @@
 package com.mymarz.core;
 
 import com.mymarz.source.ConfigFileWriter;
-import com.mymarz.source.ConfigFormatParser;
 import com.mymarz.source.FileConfigSource;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -20,10 +19,10 @@ import java.util.stream.Collectors;
  * unless the application sets {@code marz.write-back-enabled=true}.</p>
  *
  * <p>When {@link MarzBeanPostProcessor} finds a field whose key does not exist
- * in the config source (resolved via {@code defaultValue} instead), that key is
+ * in the config source, and has applied the {@code defaultValue} instead, that key is
  * recorded as "missing." After all beans are post-processed, this component
- * groups missing keys by source URI and adds them to the config files. Defaults of
- * sensitive settings are never recorded.</p>
+ * groups missing keys by source and adds them to the config files. A setting is left out
+ * when any field bound to it is sensitive.</p>
  *
  * @since 1.0.0
  */
@@ -34,6 +33,8 @@ public class SelfRegistrar {
     private final Queue<MissingKey> missingKeys = new ConcurrentLinkedQueue<>();
     private final ConfigFileWriter writer = new ConfigFileWriter();
     private final boolean writeBackEnabled;
+    /** Bindings to check for sensitive fields, or null when used without a {@link MarzBeanPostProcessor}. */
+    private volatile MarzRegistry registry;
 
     /** Create a registrar that never changes a config file. */
     public SelfRegistrar() {
@@ -45,8 +46,17 @@ public class SelfRegistrar {
         this.writeBackEnabled = writeBackEnabled;
     }
 
+    /** Let {@link #writeAll} see every binding, because a sensitive field may be registered last. */
+    void useBindings(MarzRegistry registry) {
+        this.registry = registry;
+    }
+
     /**
      * Record a key that was not found in the config source.
+     *
+     * @param key          the config key
+     * @param defaultValue the declared default, which has been converted and applied
+     * @param sourceUri    the source that was read, after resolving the default source
      */
     public void recordMissing(String key, String defaultValue, String sourceUri) {
         missingKeys.add(new MissingKey(key, defaultValue, sourceUri));
@@ -80,7 +90,7 @@ public class SelfRegistrar {
                 writeToSource(sourceUri, keys);
             } catch (Exception e) {
                 log.warn("Self-registration: failed to write {} missing key(s) to '{}': {}",
-                        keys.size(), Redaction.uri(sourceUri), e.getMessage());
+                        keys.size(), ConfigSourceResolver.display(sourceUri), e.getMessage());
             }
         }
     }
@@ -91,15 +101,15 @@ public class SelfRegistrar {
         switch (scheme) {
             case "file" -> writeToFile(sourceUri, keys);
             case "classpath" -> {
-                if (isClasspathInJar(sourceUri)) {
-                    log.info("Self-registration: skipping classpath source '{}' (inside JAR, read-only)", sourceUri);
+                if (!isClasspathFile(sourceUri)) {
+                    log.info("Self-registration: skipping classpath source '{}' (inside a JAR or not found)", sourceUri);
                 } else {
                     writeToFile(sourceUri, keys);
                 }
             }
             case "http", "https" -> log.debug("Self-registration: skipping HTTP source '{}' (not a file)", Redaction.uri(sourceUri));
-            case "platform" -> log.debug("Self-registration: skipping platform source '{}'", sourceUri);
-            default -> log.debug("Self-registration: skipping unsupported source '{}'", sourceUri);
+            case "platform" -> log.debug("Self-registration: skipping platform source '{}'", ConfigSourceResolver.display(sourceUri));
+            default -> log.debug("Self-registration: skipping unsupported source '{}'", ConfigSourceResolver.display(sourceUri));
         }
     }
 
@@ -113,23 +123,39 @@ public class SelfRegistrar {
             return;
         }
 
-        Map<String, String> existing = Files.exists(filePath)
-                ? new ConfigFormatParser().parseStrict(Files.readString(filePath), filePath.toString())
-                : Map.of();
-        Map<String, String> missing = new LinkedHashMap<>();
+        Map<String, String> defaults = new LinkedHashMap<>();
         for (MissingKey mk : keys) {
-            if (!existing.containsKey(mk.key())) missing.putIfAbsent(mk.key(), mk.defaultValue());
+            if (!isSensitive(mk.key(), filePath)) defaults.putIfAbsent(mk.key(), mk.defaultValue());
         }
-        int added = writer.write(filePath, missing);
+        if (defaults.isEmpty()) return;
+        int added = writer.writeMissing(filePath, defaults);
         if (added > 0) {
             log.info("Self-registration: wrote {} missing key(s) to '{}'", added, filePath);
         }
     }
 
-    private boolean isClasspathInJar(String sourceUri) {
+    /** @return whether any registered field reads this key from this file and is sensitive */
+    private boolean isSensitive(String key, Path file) {
+        MarzRegistry bindings = registry;
+        return bindings != null && bindings.getBindings(key).stream()
+                .anyMatch(b -> b.sensitive() && isSameFile(b.sourceId(), file));
+    }
+
+    /** Unlike {@link SourceIds}, this follows links: the writer updates the file behind a link. */
+    private static boolean isSameFile(String sourceId, Path file) {
+        if (!sourceId.startsWith("file:")) return false;
+        Path other = FileConfigSource.resolveFilePath(sourceId);
+        try {
+            return Files.isSameFile(other, file);
+        } catch (IOException e) {
+            return false; // different paths, and at least one does not exist
+        }
+    }
+
+    private boolean isClasspathFile(String sourceUri) {
         String resourcePath = sourceUri.replace("classpath:", "").replaceAll("^/+", "");
         var url = Thread.currentThread().getContextClassLoader().getResource(resourcePath);
-        return url != null && !"file".equals(url.getProtocol());
+        return url != null && "file".equals(url.getProtocol());
     }
 
     private Path resolveFilePath(String uri) {

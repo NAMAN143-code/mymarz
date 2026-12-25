@@ -1,6 +1,7 @@
 package com.example.consumer;
 
 import com.mymarz.annotation.Marz;
+import com.mymarz.source.ConfigFormatParser;
 import org.awaitility.Awaitility;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
@@ -17,7 +18,11 @@ import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
+import java.nio.file.attribute.BasicFileAttributes;
 import java.time.Duration;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Map;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
@@ -141,6 +146,54 @@ class FileSourcesTest {
             eventually(() -> assertThat(limits.marker).isEqualTo(2));
         }
         assertThat(output.getAll()).contains("secret").doesNotContain(SECRET);
+    }
+
+    // ── Write-back ──────────────────────────────────────────────────
+
+    static class Defaults {
+        @Marz(key = "explicit.limit", source = "file://target/live/a.yml", defaultValue = "7")
+        volatile int explicit = 3;
+        @Marz(key = "invalid.limit", source = "file://target/live/a.yml", defaultValue = "not-a-number")
+        volatile int invalid = 3;
+        @Marz(key = "limit", defaultValue = "5")
+        volatile int inherited = 3;
+        @Marz(key = "shared", source = "file://target/live/a.yml", defaultValue = SECRET)
+        volatile String ordinary;
+        @Marz(key = "shared", source = "file://target/live/a.yml", defaultValue = SECRET, sensitive = true)
+        volatile String careful;
+    }
+
+    @EnableAutoConfiguration
+    @Import(Defaults.class)
+    static class DefaultsApp {}
+
+    @Test
+    @DisplayName("write-back saves the defaults that were applied and are not sensitive, once")
+    void writeBack(CapturedOutput output) throws IOException {
+        Files.writeString(A, "marker: 1\n");
+        Files.writeString(JSON, "{\"marker\": 1}");
+        List<Object> written = new ArrayList<>();
+        for (int start = 1; start <= 2; start++) {
+            try (var context = new SpringApplicationBuilder(DefaultsApp.class).run(
+                    "--marz.write-back-enabled=true", "--marz.default-source=file://target/live/c.json")) {
+                Defaults bean = context.getBean(Defaults.class);
+                assertThat(bean.explicit).isEqualTo(7);
+                assertThat(bean.invalid).isEqualTo(3);
+                assertThat(bean.inherited).isEqualTo(5);
+                assertThat(bean.ordinary).isEqualTo(SECRET);
+                assertThat(bean.careful).isEqualTo(SECRET);
+            }
+            ConfigFormatParser parser = new ConfigFormatParser();
+            assertThat(parser.parseStrict(Files.readString(A), "a.yml"))
+                    .isEqualTo(Map.of("marker", "1", "explicit.limit", "7"));
+            assertThat(parser.parseStrict(Files.readString(JSON), "c.json"))
+                    .isEqualTo(Map.of("marker", "1", "limit", "5"));
+            for (Path file : List.of(A, JSON)) { // a write replaces the file, which changes its identity
+                written.add(Files.readAttributes(file, BasicFileAttributes.class).fileKey());
+            }
+        }
+        assertThat(written.subList(2, 4)).as("no write on restart").isEqualTo(written.subList(0, 2));
+        assertThat(output.getAll()).doesNotContain(SECRET, "not-a-number");
     }
 
     // ── ConfigMap on a read-only volume ─────────────────────────────

@@ -174,7 +174,7 @@ public class ConfigSourceResolver {
      * A source URI that is safe to log. The structure of an unsupported source is unknown and any
      * part of it may be a credential, so only a well-formed scheme is kept.
      */
-    private static String display(String uri) {
+    static String display(String uri) {
         return switch (extractScheme(uri)) {
             case "file", "classpath", "http", "https", "platform" -> Redaction.uri(uri);
             default -> {

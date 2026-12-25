@@ -71,6 +71,7 @@ public class MarzBeanPostProcessor implements DestructionAwareBeanPostProcessor,
         this.typeCoercer = typeCoercer;
         this.sourceResolver = sourceResolver;
         this.selfRegistrar = selfRegistrar;
+        if (selfRegistrar != null) selfRegistrar.useBindings(registry);
     }
 
     @Override
@@ -235,7 +236,8 @@ public class MarzBeanPostProcessor implements DestructionAwareBeanPostProcessor,
 
             field.setAccessible(true);
             ConfigSource source = resolveSource(annotation);
-            Object initialValue = resolveInitialValue(bean, field, annotation, source);
+            InitialValue initial = resolveInitialValue(bean, field, annotation, source);
+            Object initialValue = initial.value();
             field.set(bean, initialValue);
 
             FieldBinding binding = new FieldBinding(bean, bean.getClass().getName(),
@@ -244,6 +246,12 @@ public class MarzBeanPostProcessor implements DestructionAwareBeanPostProcessor,
                     source != null ? source.sourceId() : annotation.source());
 
             registry.register(annotation.key(), binding);
+
+            // Only now is the default known to be usable. It belongs to the source that was read,
+            // which is not always the one the annotation names.
+            if (initial.fillsMissingKey() && selfRegistrar != null && !annotation.sensitive()) {
+                selfRegistrar.recordMissing(annotation.key(), annotation.defaultValue(), source.sourceId());
+            }
         } catch (IllegalStateException e) {
             throw e; // Fail-fast: volatile/static/final/scope violations must crash the app
         } catch (Exception e) {
@@ -262,12 +270,17 @@ public class MarzBeanPostProcessor implements DestructionAwareBeanPostProcessor,
         }
     }
 
-    private Object resolveInitialValue(Object bean, Field field, Marz annotation, ConfigSource source) {
+    /**
+     * @param fillsMissingKey whether the value is the converted default of a key that an open source lacks
+     */
+    private record InitialValue(Object value, boolean fillsMissingKey) {}
+
+    private InitialValue resolveInitialValue(Object bean, Field field, Marz annotation, ConfigSource source) {
         // 1. Config source
         String raw = source != null ? source.resolve(annotation.key()) : null;
         if (raw != null) {
             try {
-                return typeCoercer.coerce(raw, field.getType());
+                return new InitialValue(typeCoercer.coerce(raw, field.getType()), false);
             } catch (Exception e) {
                 log.warn("The value of key '{}' in '{}' cannot be converted to {}; using the default",
                         annotation.key(), Redaction.uri(annotation.source()), field.getType().getSimpleName());
@@ -276,18 +289,15 @@ public class MarzBeanPostProcessor implements DestructionAwareBeanPostProcessor,
         // 2. defaultValue
         String dv = annotation.defaultValue();
         if (dv != null && !dv.isEmpty()) {
-            if (selfRegistrar != null && source != null && raw == null && !annotation.sensitive()) {
-                selfRegistrar.recordMissing(annotation.key(), dv, annotation.source());
-            }
-            try { return typeCoercer.coerce(dv, field.getType()); }
+            try { return new InitialValue(typeCoercer.coerce(dv, field.getType()), source != null && raw == null); }
             catch (Exception e) {
                 log.warn("The defaultValue of key '{}' cannot be converted to {}",
                         annotation.key(), field.getType().getSimpleName());
             }
         }
         // 3. Field initializer
-        try { return field.get(bean); }
-        catch (Exception e) { return getTypeDefault(field.getType()); }
+        try { return new InitialValue(field.get(bean), false); }
+        catch (Exception e) { return new InitialValue(getTypeDefault(field.getType()), false); }
     }
 
     private Object getTypeDefault(Class<?> type) {
