@@ -115,7 +115,7 @@ We have not published benchmarks yet. Measure with your own file sizes and platf
 | The source is… | What happens |
 |----------------|--------------|
 | Missing, unreadable, or an HTTP error | Every field keeps its value. MARZ keeps retrying. |
-| Malformed, or its root is not a map | Every field keeps its value. The log names the position of the error, not the content. |
+| Malformed, followed by extra content, or its root is not a map (an explicit `null` included) | Every field keeps its value. The log names the position of the error, not the content. |
 | Blank, after it had settings | Every field keeps its value, because a blank file is usually one that is still being written. |
 | Valid, without a key it used to have | That key is removed: see [removed keys](#default-values--removed-keys). |
 

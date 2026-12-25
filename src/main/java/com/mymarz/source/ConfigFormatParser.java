@@ -2,6 +2,7 @@ package com.mymarz.source;
 
 import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.core.type.TypeReference;
+import com.fasterxml.jackson.databind.DeserializationFeature;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.mymarz.core.Redaction;
 import org.slf4j.Logger;
@@ -27,7 +28,8 @@ import java.util.Properties;
 public class ConfigFormatParser {
 
     private static final Logger log = LoggerFactory.getLogger(ConfigFormatParser.class);
-    private static final ObjectMapper JSON_MAPPER = new ObjectMapper();
+    private static final ObjectMapper JSON_MAPPER = new ObjectMapper()
+            .enable(DeserializationFeature.FAIL_ON_TRAILING_TOKENS); // by default it stops after the first value
 
     /**
      * Parse config content into a flat key-value map.
@@ -52,7 +54,8 @@ public class ConfigFormatParser {
      * Parse config content into a flat key-value map, or fail.
      *
      * <p>A blank document, a document with only comments and an empty map are valid and have
-     * no settings. A syntax error, or a root that is not a map, is a failure.</p>
+     * no settings. A syntax error, content after the document, or a root that is not a map
+     * (including an explicit null) is a failure.</p>
      *
      * @param content raw file/response content
      * @param uri     source URI (used for format detection)
@@ -97,7 +100,8 @@ public class ConfigFormatParser {
     private Map<String, String> parseYaml(String content) {
         Yaml yaml = new Yaml();
         Object loaded = yaml.load(content);
-        if (loaded == null) {
+        // load() returns null both without a document and for a null root; compose() tells them apart.
+        if (loaded == null && yaml.compose(new StringReader(content)) == null) {
             return Collections.emptyMap(); // only comments
         }
         if (!(loaded instanceof Map)) {

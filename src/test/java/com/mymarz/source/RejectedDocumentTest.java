@@ -1,6 +1,7 @@
 package com.mymarz.source;
 
 import com.mymarz.core.FieldBinding;
+import com.mymarz.core.MarzEvent;
 import com.mymarz.core.MarzRegistry;
 import com.mymarz.core.SourceStrategyResolver.Strategy;
 import com.mymarz.type.TypeCoercer;
@@ -10,9 +11,11 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.boot.test.system.CapturedOutput;
 import org.springframework.boot.test.system.OutputCaptureExtension;
+import org.springframework.test.util.ReflectionTestUtils;
 
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
@@ -20,6 +23,9 @@ import java.net.InetSocketAddress;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Map;
 import java.util.concurrent.atomic.AtomicReference;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -35,15 +41,20 @@ class RejectedDocumentTest {
 
     @TempDir Path dir;
 
-    private final MarzRegistry registry = new MarzRegistry(e -> { }, new TypeCoercer());
+    private final List<Object> events = new ArrayList<>();
+    private final MarzRegistry registry = new MarzRegistry(events::add, new TypeCoercer());
     private final Holder holder = new Holder();
 
     private void bind(String uri, String initial) throws Exception {
+        bind(uri, initial, "2");
+    }
+
+    private void bind(String uri, String initial, String defaultValue) throws Exception {
         holder.size = Integer.parseInt(initial);
         Field field = Holder.class.getDeclaredField("size");
         field.setAccessible(true); // as the BeanPostProcessor does
         registry.register("size", new FieldBinding(holder, "Holder", "size", field,
-                new AtomicReference<>(holder.size), int.class, "size", uri, false, "2"));
+                new AtomicReference<>(holder.size), int.class, "size", uri, false, defaultValue));
     }
 
     private FileConfigSource open(Path file) {
@@ -75,6 +86,45 @@ class RejectedDocumentTest {
         assertThat(holder.size).isEqualTo(6);
     }
 
+    @ParameterizedTest
+    @CsvSource(delimiter = '|', value = {
+            "a.json | {\"size\": 4} | {\"size\": 9} trailing text | {\"size\": 7}",
+            "a.json | {\"size\": 4} | {\"size\": 9} {\"size\": 9} | {\"size\": 7}",
+            "a.json | {\"size\": 4} | null                        | {\"size\": 7}",
+            "a.json | {\"size\": 4} | {\"size\": 9              | {\"size\": 7}",
+            "a.yml  | size: 4       | null                        | size: 7",
+            "a.yml  | size: 4       | Null                        | size: 7",
+            "a.yml  | size: 4       | NULL                        | size: 7",
+            "a.yml  | size: 4       | ~                           | size: 7"})
+    @DisplayName("a rejected document changes nothing, and the next valid one applies exactly once")
+    void rejectionPreservesAcceptedState(String name, String accepted, String rejected, String corrected)
+            throws Exception {
+        Path file = Files.writeString(dir.resolve(name), accepted);
+        bind("file://" + file, "4");
+        FileConfigSource source = open(file);
+        Object acceptedChecksum = ReflectionTestUtils.getField(source, "lastKnownChecksum");
+
+        Files.writeString(file, rejected);
+        poll(source);
+        poll(source); // the source stays eligible for retry, and a retry changes nothing either
+        assertThat(holder.size).isEqualTo(4);
+        assertThat(source.getCachedState()).containsExactly(Map.entry("size", "4"));
+        assertThat(ReflectionTestUtils.getField(source, "lastKnownChecksum")).isEqualTo(acceptedChecksum);
+        assertThat(events).isEmpty();
+
+        Files.writeString(file, corrected);
+        poll(source);
+        poll(source);
+        assertThat(holder.size).isEqualTo(7);
+        assertThat(source.getCachedState()).containsExactly(Map.entry("size", "7"));
+        assertThat(ReflectionTestUtils.getField(source, "lastKnownChecksum")).isNotEqualTo(acceptedChecksum);
+        assertThat(events).singleElement().isInstanceOfSatisfying(MarzEvent.class, event -> {
+            assertThat(event.isFailure()).isFalse();
+            assertThat(event.getOldValue()).isEqualTo(4);
+            assertThat(event.getNewValue()).isEqualTo(7);
+        });
+    }
+
     @Test
     @DisplayName("a missing file keeps the value")
     void missingFile() throws Exception {
@@ -102,15 +152,39 @@ class RejectedDocumentTest {
         assertThat(holder.size).isEqualTo(2);
     }
 
-    @Test
+    @ParameterizedTest
+    @CsvSource(delimiter = '|', value = {
+            "a.yml        | size: 4       | {}",
+            "a.yml        | size: 4       | # nothing here",
+            "a.json       | {\"size\": 4} | {}",
+            "a.properties | size=4        | # nothing here"})
+    @DisplayName("removing a setting that has no declared default keeps the value")
+    void intentionalRemovalWithoutDefault(String name, String accepted, String empty) throws Exception {
+        Path file = Files.writeString(dir.resolve(name), accepted);
+        bind("file://" + file, "4", "");
+        FileConfigSource source = open(file);
+
+        Files.writeString(file, empty);
+        poll(source);
+
+        assertThat(source.getCachedState()).isEmpty();
+        assertThat(holder.size).isEqualTo(4);
+        assertThat(events).isEmpty();
+    }
+
+    @ParameterizedTest
+    @CsvSource(delimiter = '|', value = {
+            "a.yml  | size: [4                    | size: 6",
+            "a.yml  | null                        | size: 6",
+            "a.json | {\"size\": 9} trailing text | {\"size\": 6}"})
     @DisplayName("a file that is broken at startup is retried and applies once it is fixed")
-    void brokenAtStartup() throws Exception {
-        Path file = Files.writeString(dir.resolve("a.yml"), "size: [4\n");
+    void brokenAtStartup(String name, String broken, String corrected) throws Exception {
+        Path file = Files.writeString(dir.resolve(name), broken);
         bind("file://" + file, "2");
         FileConfigSource source = open(file);
         assertThat(source.resolve("size")).isNull();
 
-        Files.writeString(file, "size: 6\n");
+        Files.writeString(file, corrected);
         poll(source);
 
         assertThat(holder.size).isEqualTo(6);
@@ -128,6 +202,18 @@ class RejectedDocumentTest {
 
         assertThat(output.getAll()).contains("invalid yaml at line").doesNotContain("s3cr3t-value");
         assertThat(output.getAll().split("was not accepted", -1)).hasSize(2);
+    }
+
+    @Test
+    @DisplayName("trailing JSON content is not logged")
+    void trailingContentIsRedacted(CapturedOutput output) throws Exception {
+        Path file = Files.writeString(dir.resolve("a.json"), "{\"size\": 4}");
+        FileConfigSource source = open(file);
+
+        Files.writeString(file, "{\"size\": 4} s3cr3t-value");
+        poll(source);
+
+        assertThat(output.getAll()).contains("invalid json at line 1").doesNotContain("s3cr3t-value");
     }
 
     @Test
