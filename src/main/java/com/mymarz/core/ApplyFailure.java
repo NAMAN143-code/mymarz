@@ -8,6 +8,8 @@ package com.mymarz.core;
 public enum ApplyFailure {
     /** The value cannot be converted to the type of the field. */
     TYPE_MISMATCH,
+    /** The value was converted, but is outside the range declared with {@code min} and {@code max}. */
+    OUT_OF_RANGE,
     /** The value was converted, but writing it to the field failed. */
     WRITE_FAILED
 }

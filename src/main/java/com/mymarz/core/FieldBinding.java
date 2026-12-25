@@ -1,5 +1,7 @@
 package com.mymarz.core;
 
+import com.mymarz.type.NumericRange;
+
 import java.lang.reflect.Field;
 import java.util.concurrent.atomic.AtomicReference;
 
@@ -36,6 +38,7 @@ import java.util.concurrent.atomic.AtomicReference;
  *                      (see {@link MarzRegistry#onSourceChange})
  * @param sourceId      canonical identity of the source that owns this setting, after resolving
  *                      the default source and aliases (see {@link SourceIds})
+ * @param range         from {@code @Marz(min=..., max=...)}; {@link NumericRange#NONE} when unconstrained
  * @since 1.0.0
  */
 public record FieldBinding(
@@ -49,11 +52,23 @@ public record FieldBinding(
         String sourceUri,
         boolean sensitive,
         String defaultValue,
-        String sourceId
+        String sourceId,
+        NumericRange range
 ) {
 
     public FieldBinding {
         sourceId = SourceIds.canonical(sourceId);
+        if (range == null) range = NumericRange.NONE;
+    }
+
+    /**
+     * Constructor for bindings without a numeric range.
+     */
+    public FieldBinding(Object bean, String beanClassName, String fieldName, Field field,
+                        AtomicReference<Object> ref, Class<?> targetType, String key,
+                        String sourceUri, boolean sensitive, String defaultValue, String sourceId) {
+        this(bean, beanClassName, fieldName, field, ref, targetType, key, sourceUri, sensitive,
+                defaultValue, sourceId, NumericRange.NONE);
     }
 
     /**

@@ -38,6 +38,8 @@ class MarzAnnotationTest {
         assertThat(annotation.source()).isEqualTo("platform://marz");
         assertThat(annotation.safetyNetInterval()).isEqualTo(60000L);
         assertThat(annotation.defaultValue()).isEmpty();
+        assertThat(annotation.min()).isEmpty();
+        assertThat(annotation.max()).isEmpty();
         assertThat(annotation.type()).isEqualTo(MarzType.INFERRED);
         assertThat(annotation.description()).isEmpty();
         assertThat(annotation.requiresApproval()).isFalse();

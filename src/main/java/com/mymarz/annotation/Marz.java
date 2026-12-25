@@ -41,6 +41,8 @@ import java.lang.annotation.Target;
  *     key = "rate.limit.max-requests",
  *     source = "file:///etc/myapp/config.yml",
  *     defaultValue = "100",
+ *     min = "1",
+ *     max = "1000",
  *     type = MarzType.INTEGER,
  *     description = "Maximum API requests per minute"
  * )
@@ -88,6 +90,29 @@ public @interface Marz {
      * @return default value string (default: "")
      */
     String defaultValue() default "";
+
+    /**
+     * Smallest permitted value, inclusive. Supported on {@code int}, {@code long} and
+     * {@code double} fields and their wrappers. It is a String so that every {@code long} can be
+     * written exactly, and is converted to the type of the field.
+     *
+     * <p>A source value outside the range is rejected before the field changes, in the same way as
+     * a value of the wrong type. With a bound declared, {@code NaN} and infinite values are
+     * rejected too. The application does not start if a bound is not a number of the field's type,
+     * if {@code min} is greater than {@code max}, or if {@link #defaultValue()} is not permitted.</p>
+     *
+     * @return the lower bound, or {@code ""} for none (default: "")
+     * @since 0.1.3
+     */
+    String min() default "";
+
+    /**
+     * Largest permitted value, inclusive. See {@link #min()} for the rules.
+     *
+     * @return the upper bound, or {@code ""} for none (default: "")
+     * @since 0.1.3
+     */
+    String max() default "";
 
     /**
      * Explicit type hint for value coercion.

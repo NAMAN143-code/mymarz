@@ -2,6 +2,7 @@ package com.mymarz.platform;
 
 import com.mymarz.core.FieldBinding;
 import com.mymarz.core.MarzRegistry;
+import com.mymarz.type.NumericRange;
 import com.mymarz.type.TypeCoercer;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
@@ -194,6 +195,30 @@ class ConfigUpdateHandlerTest {
 
         assertThat(handler.onMessage(sync("{\"limit\":\"5\"}"))).contains("SOURCE_NOT_ALLOWED").doesNotContain("CONFIG_ACK");
         assertThat(bean.limit).isEqualTo(1);
+    }
+
+    @Test
+    @DisplayName("a value outside the range is answered with OUT_OF_RANGE and not saved; its siblings are")
+    void outOfRange(@TempDir Path dir) throws Exception {
+        Path file = Files.writeString(dir.resolve("a.yml"), "limit: 1\n");
+        LocalSettings bean = new LocalSettings();
+        for (String name : List.of("limit", "flag")) {
+            Field f = LocalSettings.class.getDeclaredField(name);
+            f.setAccessible(true);
+            String max = name.equals("limit") ? "10" : "";
+            registry.register(name, new FieldBinding(bean, "LocalSettings", name, f,
+                    new AtomicReference<>(f.get(bean)), f.getType(), name, "file://" + file, false, "",
+                    "file://" + file, NumericRange.of("", max, f.getType(), new TypeCoercer())));
+        }
+        ConfigUpdateHandler persisting = new ConfigUpdateHandler(registry, agent, API_KEY, "i", true, true);
+
+        String response = persisting.onMessage(sync("{\"limit\":\"11\",\"flag\":\"true\"}"));
+
+        assertThat(response).contains("\"reason\":\"OUT_OF_RANGE\"", "CONFIG_ACK");
+        assertThat(bean.limit).isEqualTo(1);
+        assertThat(bean.flag).isTrue();
+        await().untilAsserted(() -> assertThat(Files.readString(file)).contains("flag: true"));
+        assertThat(Files.readString(file)).contains("limit: 1").doesNotContain("11");
     }
 
     @Test

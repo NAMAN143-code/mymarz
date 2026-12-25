@@ -51,6 +51,8 @@ public class HttpConfigSource implements ConfigSource {
     private final HttpClient httpClient;
 
     private volatile Map<String, String> cachedState = Map.of();
+    /** Keys that failed to apply in the last batch. Another field may have accepted the same value. */
+    private volatile Set<String> pendingKeys = Set.of();
     private volatile String lastEtag;
     private volatile int consecutiveFailures = 0;
     private volatile long nextRetryTime = 0;
@@ -129,13 +131,14 @@ public class HttpConfigSource implements ConfigSource {
             if (status == 200) {
                 Map<String, String> newState = parseBody(response.body());
                 Map<String, String> previousState = cachedState;
-                Map<String, String> changedKeys = FileConfigSource.diff(previousState, newState);
+                Map<String, String> changedKeys = FileConfigSource.diff(previousState, newState, pendingKeys);
                 Set<String> failed = Set.of();
                 if (!changedKeys.isEmpty()) {
                     log.debug("HTTP poll detected {} changed key(s) from {}", changedKeys.size(), displayUri);
                     // KAN-98: per-key isolation; retain failed keys for retry.
                     failed = registry.onSourceChange(sourceId(), changedKeys);
                     cachedState = FileConfigSource.advanceCache(previousState, newState, failed);
+                    pendingKeys = failed;
                 }
                 if (failed.isEmpty()) {
                     lastEtag = etagOf(response);
