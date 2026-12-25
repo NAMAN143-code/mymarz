@@ -176,6 +176,15 @@ class SelfRegistrarTest {
     }
 
     @Test
+    @DisplayName("a source with an invalid path does not stop the others")
+    void invalidPath(@TempDir Path tempDir) {
+        registrar.recordMissing("key", "1", "file:///invalid\0path.yml");
+        registrar.recordMissing("key", "1", "file://" + tempDir.resolve("valid.yml"));
+        registrar.writeAll();
+        assertThat(tempDir.resolve("valid.yml")).hasContent("key: 1");
+    }
+
+    @Test
     @DisplayName("credentials in a skipped source are not logged")
     void skippedSourceIsRedacted(CapturedOutput output) {
         Logger logger = (Logger) LoggerFactory.getLogger(SelfRegistrar.class);

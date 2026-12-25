@@ -157,6 +157,10 @@ class FileSourcesTest {
         volatile int invalid = 3;
         @Marz(key = "limit", defaultValue = "5")
         volatile int inherited = 3;
+        @Marz(key = "conflict", source = "file://target/live/a.yml", defaultValue = "5")
+        volatile int five;
+        @Marz(key = "conflict", source = "file://target/live/a.yml", defaultValue = "7")
+        volatile int seven;
         @Marz(key = "shared", source = "file://target/live/a.yml", defaultValue = SECRET)
         volatile String ordinary;
         @Marz(key = "shared", source = "file://target/live/a.yml", defaultValue = SECRET, sensitive = true)
@@ -168,7 +172,7 @@ class FileSourcesTest {
     static class DefaultsApp {}
 
     @Test
-    @DisplayName("write-back saves the defaults that were applied and are not sensitive, once")
+    @DisplayName("write-back saves the defaults that were applied, agree and are not sensitive, once")
     void writeBack(CapturedOutput output) throws IOException {
         Files.writeString(A, "marker: 1\n");
         Files.writeString(JSON, "{\"marker\": 1}");
@@ -180,6 +184,8 @@ class FileSourcesTest {
                 assertThat(bean.explicit).isEqualTo(7);
                 assertThat(bean.invalid).isEqualTo(3);
                 assertThat(bean.inherited).isEqualTo(5);
+                assertThat(bean.five).isEqualTo(5);
+                assertThat(bean.seven).isEqualTo(7);
                 assertThat(bean.ordinary).isEqualTo(SECRET);
                 assertThat(bean.careful).isEqualTo(SECRET);
             }
