@@ -305,6 +305,77 @@ class WriteBackTest {
         assertThat(output.getAll()).contains("[limit, name]").doesNotContain("first-marker", "second-marker");
     }
 
+    // ── Paths that differ only in case ──────────────────────────────
+
+    /** What the file system under test does; the expectations below differ accordingly. */
+    private boolean ignoresCase() throws IOException {
+        Path lower = Files.createFile(dir.resolve("case-check"));
+        boolean ignoresCase = Files.exists(dir.resolve("CASE-CHECK"));
+        Files.delete(lower);
+        return ignoresCase;
+    }
+
+    @ParameterizedTest(name = "sensitive field first: {0}, other path: {1}")
+    @CsvSource({"true,alias/new/CONFIG.yml", "false,alias/new/CONFIG.yml",
+            "true,alias/NEW/config.yml", "false,alias/NEW/config.yml"})
+    @DisplayName("a missing file is one file in any capitalization only where the file system ignores case")
+    void mixedSensitivityInAnotherCase(boolean sensitiveFirst, String path, CapturedOutput output) throws IOException {
+        boolean sameFile = ignoresCase();
+        Path real = Files.createDirectory(dir.resolve("real"));
+        Files.createSymbolicLink(DIRECT.resolve("linked"), real);
+        Files.createSymbolicLink(dir.resolve("alias"), real);
+        Path inherited = dir.resolve(path);
+        Class<?>[] beans = sensitiveFirst
+                ? new Class<?>[] {CarefulThroughLink.class, Ordinary.class, Limit.class}
+                : new Class<?>[] {Limit.class, Ordinary.class, CarefulThroughLink.class};
+
+        for (int start = 1; start <= 2; start++) {
+            app(uri(inherited), beans).run(context ->
+                    assertThat(context.getBean(CarefulThroughLink.class).value).isEqualTo(MARKER));
+            assertThat(read(inherited)).isEqualTo(sameFile
+                    ? Map.of("limit", "5") : Map.of("limit", "5", "token", MARKER));
+        }
+        assertThat(Files.exists(real.resolve("new/config.yml"))).isEqualTo(sameFile);
+        try (var entries = Files.list(real)) {
+            assertThat(entries).as("nothing else is left behind").hasSize(1);
+        }
+        assertThat(output.getAll()).doesNotContain(MARKER);
+    }
+
+    @ParameterizedTest(name = "5 before 7: {0}")
+    @ValueSource(booleans = {true, false})
+    @DisplayName("different defaults conflict in any capitalization only where the file system ignores case")
+    void conflictingDefaultsInAnotherCase(boolean fiveFirst) throws IOException {
+        boolean sameFile = ignoresCase();
+        Path real = Files.createDirectory(dir.resolve("real"));
+        Files.createSymbolicLink(DIRECT.resolve("linked"), real);
+        Class<?>[] beans = fiveFirst
+                ? new Class<?>[] {Five.class, Seven.class} : new Class<?>[] {Seven.class, Five.class};
+
+        for (int start = 1; start <= 2; start++) {
+            app(uri(real.resolve("CONFIG.yml")), beans).run(context -> {
+                assertThat(context.getBean(Five.class).limit).isEqualTo(5);
+                assertThat(context.getBean(Seven.class).limit).isEqualTo(7);
+            });
+            assertThat(read(real.resolve("CONFIG.yml"))).isEqualTo(sameFile ? Map.of("same", "1")
+                    : Map.of("same", "1", "limit", "5", "name", "first-marker"));
+            assertThat(read(real.resolve("config.yml"))).isEqualTo(sameFile ? Map.of("same", "1")
+                    : Map.of("same", "1", "limit", "7", "name", "second-marker"));
+        }
+    }
+
+    @Test
+    @DisplayName("a source behind a link cycle is not written, and the application starts")
+    void linkCycle(CapturedOutput output) throws IOException {
+        Path a = Files.createSymbolicLink(dir.resolve("a.yml"), Path.of("b.yml"));
+        Path b = Files.createSymbolicLink(dir.resolve("b.yml"), Path.of("a.yml"));
+        app(uri(a), Limit.class).run(context ->
+                assertThat(context.getBean(Limit.class).limit).isEqualTo(5));
+        assertThat(Files.readSymbolicLink(a)).isEqualTo(Path.of("b.yml"));
+        assertThat(Files.readSymbolicLink(b)).isEqualTo(Path.of("a.yml"));
+        assertThat(output.getAll()).contains("failed to write 1 missing key(s)");
+    }
+
     // ── Files that must not change ──────────────────────────────────
 
     static class Limit {
