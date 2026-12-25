@@ -217,6 +217,94 @@ class WriteBackTest {
         assertThat(output.getAll()).doesNotContain(MARKER);
     }
 
+    static class CarefulThroughLink {
+        @Marz(key = "token", source = "file://target/write-back/linked/new/config.yml",
+                defaultValue = MARKER, sensitive = true)
+        volatile String value;
+    }
+
+    @ParameterizedTest(name = "sensitive field first: {0}, other path: {1}")
+    @CsvSource({"true,alias/new/config.yml", "false,alias/new/config.yml",
+            "true,dangling.yml", "false,dangling.yml"})
+    @DisplayName("a sensitive setting is recognised through links to a file that does not exist yet")
+    void mixedSensitivityInMissingFile(boolean sensitiveFirst, String path, CapturedOutput output) throws IOException {
+        Path real = Files.createDirectory(dir.resolve("real"));
+        Files.createSymbolicLink(DIRECT.resolve("linked"), real);
+        Files.createSymbolicLink(dir.resolve("alias"), real);
+        Files.createSymbolicLink(dir.resolve("dangling.yml"), Path.of("real/new/config.yml"));
+        Path inherited = dir.resolve(path);
+        Class<?>[] beans = sensitiveFirst
+                ? new Class<?>[] {CarefulThroughLink.class, Ordinary.class, OtherFile.class, Limit.class}
+                : new Class<?>[] {Limit.class, OtherFile.class, Ordinary.class, CarefulThroughLink.class};
+
+        for (int start = 1; start <= 2; start++) {
+            app(uri(inherited), beans).run(context -> {
+                assertThat(context.getBean(Ordinary.class).value).isEqualTo(MARKER);
+                assertThat(context.getBean(CarefulThroughLink.class).value).isEqualTo(MARKER);
+            });
+            assertThat(read(inherited)).containsOnly(Map.entry("limit", "5"));
+            assertThat(read(DIRECT.resolve("other.yml"))).containsOnly(Map.entry("token", MARKER));
+        }
+        assertThat(output.getAll()).doesNotContain(MARKER);
+    }
+
+    // ── Conflicting defaults ────────────────────────────────────────
+
+    static class Five {
+        @Marz(key = "limit", defaultValue = "5")
+        volatile int limit;
+        @Marz(key = "name", defaultValue = "first-marker")
+        volatile String name;
+        @Marz(key = "same", defaultValue = "1")
+        volatile int same;
+    }
+
+    static class Seven {
+        @Marz(key = "limit", source = "file://target/write-back/linked/config.yml", defaultValue = "7")
+        volatile int limit;
+        @Marz(key = "name", source = "file://target/write-back/linked/config.yml", defaultValue = "second-marker")
+        volatile String name;
+        @Marz(key = "same", source = "file://target/write-back/linked/config.yml", defaultValue = "1")
+        volatile int same;
+    }
+
+    static class Independent {
+        @Marz(key = "limit", source = "file://target/write-back/other.yml", defaultValue = "9")
+        volatile int limit;
+    }
+
+    @ParameterizedTest(name = "5 before 7: {0}, linked: {1}, file exists: {2}")
+    @CsvSource({"true,false,true", "false,false,true", "true,true,true", "false,true,true",
+            "true,false,false", "false,false,false", "true,true,false", "false,true,false"})
+    @DisplayName("a setting with different defaults is skipped with one warning, in either order")
+    void conflictingDefaults(boolean fiveFirst, boolean linked, boolean exists, CapturedOutput output)
+            throws IOException {
+        Path real = Files.createDirectory(dir.resolve("real"));
+        Files.createSymbolicLink(DIRECT.resolve("linked"), real);
+        Path file = real.resolve("config.yml");
+        if (exists) Files.writeString(file, "keep: 1\n");
+        Path inherited = linked ? file : DIRECT.resolve("linked/config.yml");
+        Class<?>[] beans = fiveFirst
+                ? new Class<?>[] {Five.class, Seven.class, Independent.class}
+                : new Class<?>[] {Independent.class, Seven.class, Five.class};
+
+        Object written = null;
+        for (int start = 1; start <= 2; start++) {
+            app(uri(inherited), beans).run(context -> {
+                assertThat(context.getBean(Five.class).limit).isEqualTo(5);
+                assertThat(context.getBean(Seven.class).limit).isEqualTo(7);
+                assertThat(context.getBean(Independent.class).limit).isEqualTo(9);
+            });
+            assertThat(read(file)).isEqualTo(exists ? Map.of("keep", "1", "same", "1") : Map.of("same", "1"));
+            assertThat(read(DIRECT.resolve("other.yml"))).containsOnly(Map.entry("limit", "9"));
+            assertThat(output.getAll().split("have different defaults", -1)).as("one warning per start")
+                    .hasSize(start + 1);
+            if (start == 1) written = identity(file);
+        }
+        assertThat(identity(file)).as("no write on restart").isEqualTo(written);
+        assertThat(output.getAll()).contains("[limit, name]").doesNotContain("first-marker", "second-marker");
+    }
+
     // ── Files that must not change ──────────────────────────────────
 
     static class Limit {

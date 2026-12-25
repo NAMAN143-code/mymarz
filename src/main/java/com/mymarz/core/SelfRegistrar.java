@@ -21,8 +21,8 @@ import java.util.stream.Collectors;
  * <p>When {@link MarzBeanPostProcessor} finds a field whose key does not exist
  * in the config source, and has applied the {@code defaultValue} instead, that key is
  * recorded as "missing." After all beans are post-processed, this component
- * groups missing keys by source and adds them to the config files. A setting is left out
- * when any field bound to it is sensitive.</p>
+ * groups missing keys by file and adds them to the config files. A setting is left out
+ * when any field bound to it is sensitive, or when its fields have different defaults.</p>
  *
  * @since 1.0.0
  */
@@ -78,44 +78,48 @@ public class SelfRegistrar {
             return;
         }
 
-        // Group by source, so that two spellings of one file are written together
-        Map<String, List<MissingKey>> bySource = missingKeys.stream()
-                .collect(Collectors.groupingBy(mk -> SourceIds.canonical(mk.sourceUri())));
-
-        for (var entry : bySource.entrySet()) {
-            String sourceUri = entry.getKey();
-            List<MissingKey> keys = entry.getValue();
-
+        // Group by source, and then by file, because links can lead from two sources to one file
+        Map<String, List<MissingKey>> bySource = missingKeys.stream().collect(Collectors.groupingBy(
+                mk -> SourceIds.canonical(mk.sourceUri()), LinkedHashMap::new, Collectors.toList()));
+        Map<Path, List<MissingKey>> byFile = new LinkedHashMap<>();
+        bySource.forEach((sourceUri, keys) -> {
             try {
-                writeToSource(sourceUri, keys);
+                if (!isFile(sourceUri)) return;
+                Path file = resolveFilePath(sourceUri);
+                Path known = byFile.keySet().stream().filter(p -> isSameFile(p, file)).findFirst().orElse(file);
+                byFile.computeIfAbsent(known, p -> new ArrayList<>()).addAll(keys);
+            } catch (Exception e) {
+                log.warn("Self-registration: skipping {} missing key(s), cannot locate '{}': {}",
+                        keys.size(), ConfigSourceResolver.display(sourceUri), Redaction.cause(e));
+            }
+        });
+
+        byFile.forEach((file, keys) -> {
+            try {
+                writeToFile(file, keys);
             } catch (Exception e) {
                 log.warn("Self-registration: failed to write {} missing key(s) to '{}': {}",
-                        keys.size(), ConfigSourceResolver.display(sourceUri), e.getMessage());
+                        keys.size(), file, e.getMessage());
             }
-        }
+        });
     }
 
-    private void writeToSource(String sourceUri, List<MissingKey> keys) throws IOException {
-        String scheme = extractScheme(sourceUri);
-
-        switch (scheme) {
-            case "file" -> writeToFile(sourceUri, keys);
+    /** @return whether the source is a file that may be updated; the reason is logged when it is not */
+    private boolean isFile(String sourceUri) {
+        switch (extractScheme(sourceUri)) {
+            case "file" -> { return true; }
             case "classpath" -> {
-                if (!isClasspathFile(sourceUri)) {
-                    log.info("Self-registration: skipping classpath source '{}' (inside a JAR or not found)", sourceUri);
-                } else {
-                    writeToFile(sourceUri, keys);
-                }
+                if (isClasspathFile(sourceUri)) return true;
+                log.info("Self-registration: skipping classpath source '{}' (inside a JAR or not found)", sourceUri);
             }
             case "http", "https" -> log.debug("Self-registration: skipping HTTP source '{}' (not a file)", Redaction.uri(sourceUri));
             case "platform" -> log.debug("Self-registration: skipping platform source '{}'", ConfigSourceResolver.display(sourceUri));
             default -> log.debug("Self-registration: skipping unsupported source '{}'", ConfigSourceResolver.display(sourceUri));
         }
+        return false;
     }
 
-    private void writeToFile(String sourceUri, List<MissingKey> keys) throws IOException {
-        Path filePath = resolveFilePath(sourceUri);
-
+    private void writeToFile(Path filePath, List<MissingKey> keys) throws IOException {
         // Check if writable
         if (Files.exists(filePath) && !Files.isWritable(filePath)) {
             log.warn("Self-registration: config file '{}' is read-only. Skipping {} missing key(s).",
@@ -124,8 +128,17 @@ public class SelfRegistrar {
         }
 
         Map<String, String> defaults = new LinkedHashMap<>();
+        Set<String> conflicts = new TreeSet<>();
         for (MissingKey mk : keys) {
-            if (!isSensitive(mk.key(), filePath)) defaults.putIfAbsent(mk.key(), mk.defaultValue());
+            if (isSensitive(mk.key(), filePath)) continue;
+            String other = defaults.putIfAbsent(mk.key(), mk.defaultValue());
+            if (other != null && !other.equals(mk.defaultValue())) conflicts.add(mk.key());
+        }
+        if (!conflicts.isEmpty()) {
+            // Saving one of them would change the other fields at the next start.
+            log.warn("Self-registration: fields bound to '{}' have different defaults for {}. "
+                    + "These settings are not written.", filePath, conflicts);
+            defaults.keySet().removeAll(conflicts);
         }
         if (defaults.isEmpty()) return;
         int added = writer.writeMissing(filePath, defaults);
@@ -138,17 +151,17 @@ public class SelfRegistrar {
     private boolean isSensitive(String key, Path file) {
         MarzRegistry bindings = registry;
         return bindings != null && bindings.getBindings(key).stream()
-                .anyMatch(b -> b.sensitive() && isSameFile(b.sourceId(), file));
+                .anyMatch(b -> b.sensitive() && b.sourceId().startsWith("file:")
+                        && isSameFile(FileConfigSource.resolveFilePath(b.sourceId()), file));
     }
 
     /** Unlike {@link SourceIds}, this follows links: the writer updates the file behind a link. */
-    private static boolean isSameFile(String sourceId, Path file) {
-        if (!sourceId.startsWith("file:")) return false;
-        Path other = FileConfigSource.resolveFilePath(sourceId);
+    private static boolean isSameFile(Path a, Path b) {
         try {
-            return Files.isSameFile(other, file);
+            return Files.isSameFile(a, b);
         } catch (IOException e) {
-            return false; // different paths, and at least one does not exist
+            // At least one does not exist yet or is not accessible: compare where a write would go.
+            return ConfigFileWriter.destination(a).equals(ConfigFileWriter.destination(b));
         }
     }
 

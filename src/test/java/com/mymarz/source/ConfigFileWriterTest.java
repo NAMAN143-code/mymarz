@@ -112,4 +112,28 @@ class ConfigFileWriterTest {
             assertThat(entries).hasSize(2);
         }
     }
+
+    @Test
+    @DisplayName("a link to a file that does not exist yet is kept, and the file is created")
+    void missingBehindLinks() throws IOException {
+        Path real = Files.createDirectory(dir.resolve("real"));
+        Path alias = Files.createSymbolicLink(dir.resolve("alias"), real);
+        Path link = Files.createSymbolicLink(dir.resolve("link.yml"), Path.of("alias/new/a.yml"));
+
+        writer.write(link, Map.of("a", "1"));
+
+        assertThat(link).isSymbolicLink();
+        assertThat(read(real.resolve("new/a.yml"))).containsOnly(Map.entry("a", "1"));
+        assertThat(ConfigFileWriter.destination(alias.resolve("absent.yml")))
+                .isEqualTo(ConfigFileWriter.destination(real.resolve("absent.yml")))
+                .isNotEqualTo(ConfigFileWriter.destination(dir.resolve("absent.yml")));
+    }
+
+    @Test
+    @DisplayName("links that lead back to themselves have a destination")
+    void linkLoop() throws IOException {
+        Path a = Files.createSymbolicLink(dir.resolve("a.yml"), Path.of("b.yml"));
+        Files.createSymbolicLink(dir.resolve("b.yml"), Path.of("a.yml"));
+        assertThat(ConfigFileWriter.destination(a).getParent()).isEqualTo(dir.toRealPath());
+    }
 }

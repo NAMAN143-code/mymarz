@@ -34,6 +34,9 @@ public final class ConfigFileWriter {
 
     private static final ObjectMapper JSON = new ObjectMapper();
 
+    /** Ends the search in a chain of links that leads back to itself. */
+    private static final int MAX_LINKS = 16;
+
     private final ConfigFormatParser parser = new ConfigFormatParser();
 
     /**
@@ -62,8 +65,7 @@ public final class ConfigFileWriter {
     }
 
     private int update(Path file, Map<String, String> changes, boolean onlyMissing) throws IOException {
-        // Replace the file a link points to, not the link itself.
-        Path target = Files.exists(file) ? file.toRealPath() : file.toAbsolutePath();
+        Path target = destination(file);
         String name = file.toString();
         String before = Files.exists(target) ? Files.readString(target) : "";
 
@@ -90,6 +92,35 @@ public final class ConfigFileWriter {
         }
         replace(target, after);
         return pending.size();
+    }
+
+    /**
+     * The file that a write to the given path creates or replaces: the one a link points to,
+     * not the link itself. Links are followed even when the file does not exist yet, so
+     * different links to one missing file have the same destination.
+     *
+     * @param file the config file
+     * @return its absolute path without links, as far as they can be resolved
+     */
+    public static Path destination(Path file) {
+        return destination(file.toAbsolutePath(), MAX_LINKS);
+    }
+
+    private static Path destination(Path file, int linksLeft) {
+        try {
+            return file.toRealPath();
+        } catch (IOException e) {
+            // It does not exist or is not accessible: resolve the part of the path that is.
+        }
+        Path parent = file.getParent();
+        if (parent == null) return file;
+        Path path = destination(parent, linksLeft).resolve(file.getFileName()).normalize();
+        if (linksLeft == 0 || !Files.isSymbolicLink(path)) return path;
+        try {
+            return destination(path.resolveSibling(Files.readSymbolicLink(path)), linksLeft - 1);
+        } catch (IOException e) {
+            return path;
+        }
     }
 
     private Map<String, String> parse(String content, String name) throws IOException {
