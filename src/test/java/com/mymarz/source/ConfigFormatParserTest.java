@@ -4,10 +4,13 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.util.Map;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /**
  * Unit tests for {@link ConfigFormatParser}.
@@ -146,6 +149,97 @@ class ConfigFormatParserTest {
             String content = "# This is a comment\nkey=value\n";
             Map<String, String> result = parser.parse(content, "config.properties");
             assertThat(result).containsEntry("key", "value").doesNotContainKey("# This is a comment");
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Strict parsing
+    // -------------------------------------------------------------------------
+
+    @Nested
+    @DisplayName("Strict parsing")
+    class StrictParsing {
+
+        @ParameterizedTest
+        @ValueSource(strings = {
+                "{\"limit\":9} trailing text", "{\"limit\":9}}", "{\"limit\":9},", "{\"limit\":9} # note",
+                "{\"limit\":9} {\"limit\":10}", "{\"limit\":9}\n{}", "{\"limit\":9} null", "{} []",
+                "null", " null\n", "[]", "[{\"limit\":9}]", "\"text\"", "\"\"", "9", "true",
+                "{", "{\"limit\":9", "{\"limit\":}", "{\"limit\":9,}"})
+        @DisplayName("rejects JSON that is not exactly one complete object")
+        void rejectsJson(String content) {
+            assertRejected(content, "config.json", "invalid json");
+        }
+
+        @ParameterizedTest
+        @ValueSource(strings = {
+                "null", "Null", "NULL", "~", "null\n", "# note\nnull # note\n", "--- null\n", "--- ~\n...\n",
+                "!!null ''", "&root null", "---\n",
+                "- limit\n", "[]", "text", "9", "true", "''",
+                "limit: 9\n---\nlimit: 10\n", "null\n---\nlimit: 9\n", "limit: 9\n---\nnull\n",
+                "limit: [9\n", "{limit: 9", "limit: \"9\n", "{limit: 9} trailing"})
+        @DisplayName("rejects YAML that is not exactly one complete map")
+        void rejectsYaml(String content) {
+            assertRejected(content, "config.yml", "invalid yaml");
+        }
+
+        @Test
+        @DisplayName("rejects an explicit null when the format is not known from the URI")
+        void rejectsNullWithoutExtension() {
+            assertRejected("null", "http://localhost/config", "invalid yaml");
+        }
+
+        @Test
+        @DisplayName("rejects a malformed escape in .properties")
+        void rejectsProperties() {
+            assertRejected("limit=\\u00zz", "config.properties", "invalid properties");
+        }
+
+        @ParameterizedTest
+        @ValueSource(strings = {"{\"limit\":9}", "{\"limit\":9} \t\r\n\n", "\n {\"limit\":9}\n"})
+        @DisplayName("accepts whitespace around a JSON object")
+        void acceptsJsonWhitespace(String content) {
+            assertThat(parser.parseStrict(content, "config.json")).containsExactly(Map.entry("limit", "9"));
+        }
+
+        @ParameterizedTest
+        @ValueSource(strings = {"limit: 9", "---\nlimit: 9\n...\n", "{limit: 9} # note\n", "limit: 9\nunset: null\n"})
+        @DisplayName("accepts a single YAML map")
+        void acceptsYamlMap(String content) {
+            assertThat(parser.parseStrict(content, "config.yml")).containsExactly(Map.entry("limit", "9"));
+        }
+
+        @ParameterizedTest
+        @ValueSource(strings = {"{}", "--- {}\n", "# note\n", "\n  # null\n# limit: 9\n", "", " \n"})
+        @DisplayName("accepts YAML without a document, and an empty map, as no settings")
+        void acceptsEmptyYaml(String content) {
+            assertThat(parser.parseStrict(content, "config.yml")).isEmpty();
+        }
+
+        @Test
+        @DisplayName("accepts an empty JSON object and comment-only .properties as no settings")
+        void acceptsOtherEmptyDocuments() {
+            assertThat(parser.parseStrict("{}\n", "config.json")).isEmpty();
+            assertThat(parser.parseStrict("# note\n", "config.properties")).isEmpty();
+        }
+
+        @ParameterizedTest
+        @ValueSource(strings = {
+                "{\"token\":\"s3cr3t\"} s3cr3t", "{\"token\":\"s3cr3t\"} \"s3cr3t\"", "{\"token\":\"s3cr3t\"} {\"s3cr3t\":1}"})
+        @DisplayName("reports where the trailing JSON content is, but not what it is")
+        void trailingContentIsNotQuoted(String content) {
+            assertThatThrownBy(() -> parser.parseStrict(content, "config.json"))
+                    .isInstanceOf(ConfigParseException.class)
+                    .hasMessageContaining("invalid json at line 1, column ")
+                    .hasMessageNotContaining("s3cr3t")
+                    .hasNoCause();
+        }
+
+        private void assertRejected(String content, String uri, String message) {
+            assertThatThrownBy(() -> parser.parseStrict(content, uri))
+                    .isInstanceOf(ConfigParseException.class)
+                    .hasMessageStartingWith(message)
+                    .hasNoCause();
         }
     }
 

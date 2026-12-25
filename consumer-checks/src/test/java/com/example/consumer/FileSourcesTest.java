@@ -27,6 +27,7 @@ class FileSourcesTest {
 
     private static final Path A = Path.of("target/live/a.yml");
     private static final Path B = Path.of("target/live/b.yml");
+    private static final Path JSON = Path.of("target/live/c.json");
     private static final String SECRET = "sk-placeholder-0000";
 
     static class Limits {
@@ -85,6 +86,37 @@ class FileSourcesTest {
 
             Files.writeString(A, "limit: 12\nmarker: 2\n");
             eventually(() -> assertThat(limits.fromA).isEqualTo(12));
+        }
+    }
+
+    static class JsonLimits {
+        @Marz(key = "limit", source = "file://target/live/c.json", defaultValue = "2")
+        volatile int limit;
+    }
+
+    @EnableAutoConfiguration
+    @Import({Limits.class, JsonLimits.class})
+    static class JsonApp {}
+
+    @Test
+    @DisplayName("an explicit null and content after a JSON document are rejected without a restart")
+    void invalidRoot(CapturedOutput output) throws IOException {
+        Files.writeString(JSON, "{\"limit\": 4}");
+        try (var context = new SpringApplicationBuilder(JsonApp.class).run()) {
+            Limits yaml = context.getBean(Limits.class);
+            JsonLimits json = context.getBean(JsonLimits.class);
+
+            Files.writeString(A, "null\n");
+            Files.writeString(JSON, "{\"limit\": 9} trailing text");
+            eventually(() -> assertThat(output.getAll())
+                    .contains("a.yml was not accepted: invalid yaml", "c.json was not accepted: invalid json"));
+            assertThat(yaml.fromA).isEqualTo(10);
+            assertThat(json.limit).isEqualTo(4);
+
+            Files.writeString(A, "limit: 12\n");
+            Files.writeString(JSON, "{\"limit\": 7}\n");
+            eventually(() -> assertThat(yaml.fromA).isEqualTo(12));
+            eventually(() -> assertThat(json.limit).isEqualTo(7));
         }
     }
 

@@ -1,22 +1,35 @@
 package com.mymarz.source;
 
 import com.mymarz.core.FieldBinding;
+import com.mymarz.core.MarzEvent;
 import com.mymarz.core.MarzRegistry;
 import com.mymarz.type.TypeCoercer;
 import com.sun.net.httpserver.HttpServer;
 import org.junit.jupiter.api.*;
+import org.junit.jupiter.api.extension.ExtendWith;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
+import org.mockito.ArgumentCaptor;
+import org.springframework.boot.test.system.CapturedOutput;
+import org.springframework.boot.test.system.OutputCaptureExtension;
+import org.springframework.context.ApplicationEvent;
 import org.springframework.context.ApplicationEventPublisher;
 
 import java.io.IOException;
 import java.io.OutputStream;
+import java.lang.reflect.Field;
 import java.net.InetSocketAddress;
+import java.nio.charset.StandardCharsets;
 import java.util.List;
+import java.util.Map;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.verifyNoInteractions;
 
 /**
  * Expanded tests for {@link HttpConfigSource}.
@@ -25,16 +38,18 @@ import static org.mockito.Mockito.mock;
  * lightweight integration tests without WireMock dependency.
  * Covers: successful poll, ETag 304, circuit breaker, failure recovery.
  */
+@ExtendWith(OutputCaptureExtension.class)
 class HttpConfigSourcePollTest {
 
     private HttpServer server;
+    private ApplicationEventPublisher publisher;
     private MarzRegistry registry;
     private ConfigFormatParser parser;
     private int port;
 
     @BeforeEach
     void setUp() throws IOException {
-        ApplicationEventPublisher publisher = mock(ApplicationEventPublisher.class);
+        publisher = mock(ApplicationEventPublisher.class);
         TypeCoercer coercer = new TypeCoercer();
         registry = new MarzRegistry(publisher, coercer);
         parser = new ConfigFormatParser();
@@ -187,6 +202,120 @@ class HttpConfigSourcePollTest {
         // key forever (the exact regression this guards).
         assertThat(ifNoneMatchSeen.get(1)).isEqualTo("etag-1"); // poison poll: conditional
         assertThat(ifNoneMatchSeen.get(2)).isEqualTo("<none>"); // retry poll: unconditional
+    }
+
+    // ═══════════════════════════════════════════════════════════════════
+    // REJECTED DOCUMENT — accepted settings and ETag are kept
+    // ═══════════════════════════════════════════════════════════════════
+
+    static class Limits {
+        volatile int limit = 4;
+    }
+
+    private final Limits limits = new Limits();
+    private final AtomicReference<String> body = new AtomicReference<>();
+    private final AtomicReference<String> etag = new AtomicReference<>();
+    private final AtomicReference<String> ifNoneMatch = new AtomicReference<>();
+
+    private void respond(String newBody, String newEtag) {
+        body.set(newBody);
+        etag.set(newEtag);
+    }
+
+    /** Serve {@link #body} at the given path, bind {@code limit} to it and create the source. */
+    private HttpConfigSource openLimits(String path, String defaultValue) throws Exception {
+        server.createContext(path, exchange -> {
+            ifNoneMatch.set(exchange.getRequestHeaders().getFirst("If-None-Match"));
+            byte[] bytes = body.get().getBytes(StandardCharsets.UTF_8);
+            exchange.getResponseHeaders().add("ETag", etag.get());
+            exchange.sendResponseHeaders(200, bytes.length);
+            try (OutputStream os = exchange.getResponseBody()) { os.write(bytes); }
+        });
+        server.start();
+        String uri = "http://localhost:" + port + path;
+        Field field = Limits.class.getDeclaredField("limit");
+        field.setAccessible(true); // as the BeanPostProcessor does
+        registry.register("limit", new FieldBinding(limits, "Limits", "limit", field, new AtomicReference<>(limits.limit),
+                int.class, "limit", uri, false, defaultValue));
+        return new HttpConfigSource(uri, parser, registry, 1);
+    }
+
+    @ParameterizedTest
+    @CsvSource(delimiter = '|', value = {
+            "/config.json | {\"limit\": 4} | {\"limit\": 9} s3cr3t       | {\"limit\": 7}",
+            "/config.json | {\"limit\": 4} | {\"limit\": 9} {\"limit\": 9} | {\"limit\": 7}",
+            "/config.json | {\"limit\": 4} | null                      | {\"limit\": 7}",
+            "/config.yml  | limit: 4      | null                      | limit: 7",
+            "/config.yml  | limit: 4      | ~                         | limit: 7",
+            "/config      | {\"limit\": 4} | null                      | {\"limit\": 7}"})
+    @DisplayName("poll(): a rejected document changes nothing, and the next valid one applies exactly once")
+    void poll_rejectedDocument_preservesAcceptedState(String path, String accepted, String rejected,
+                                                      String corrected, CapturedOutput output) throws Exception {
+        respond(accepted, "v1");
+        HttpConfigSource source = openLimits(path, "2");
+
+        respond(rejected, "rejected");
+        source.poll();
+        source.poll();
+        assertThat(ifNoneMatch.get()).isEqualTo("v1");
+        assertThat(limits.limit).isEqualTo(4);
+        assertThat(source.getCachedState()).containsExactly(Map.entry("limit", "4"));
+        assertThat(source.getLastEtag()).isEqualTo("v1");
+        assertThat(source.getConsecutiveFailures()).isEqualTo(2);
+        assertThat(output.getAll()).contains("was not accepted: invalid").doesNotContain("s3cr3t");
+        verifyNoInteractions(publisher);
+
+        respond(corrected, "v2");
+        source.poll();
+        source.poll();
+        assertThat(limits.limit).isEqualTo(7);
+        assertThat(source.getLastEtag()).isEqualTo("v2");
+        assertThat(source.getConsecutiveFailures()).isZero();
+        ArgumentCaptor<ApplicationEvent> events = ArgumentCaptor.forClass(ApplicationEvent.class);
+        verify(publisher).publishEvent(events.capture()); // exactly once
+        assertThat(events.getValue()).isInstanceOfSatisfying(MarzEvent.class, event -> {
+            assertThat(event.isFailure()).isFalse();
+            assertThat(event.getOldValue()).isEqualTo(4);
+            assertThat(event.getNewValue()).isEqualTo(7);
+        });
+    }
+
+    @ParameterizedTest
+    @CsvSource(delimiter = '|', value = {
+            "/config.json | {\"limit\": 9} trailing text | {\"limit\": 7}",
+            "/config.yml  | null                         | limit: 7"})
+    @DisplayName("an initial document that is rejected leaves no ETag, and the next valid one applies")
+    void initialLoad_rejectedDocument_recovers(String path, String rejected, String corrected) throws Exception {
+        respond(rejected, "rejected");
+        HttpConfigSource source = openLimits(path, "2");
+        assertThat(source.getCachedState()).isEmpty();
+        assertThat(source.getLastEtag()).isNull();
+
+        respond(corrected, "v1");
+        source.poll();
+        assertThat(ifNoneMatch.get()).isNull();
+        assertThat(limits.limit).isEqualTo(7);
+        assertThat(source.getLastEtag()).isEqualTo("v1");
+    }
+
+    @ParameterizedTest
+    @CsvSource(delimiter = '|', value = {
+            "/config.json | {\"limit\": 4} | {}             | 2  | 2",
+            "/config.json | {\"limit\": 4} | {}             | '' | 4",
+            "/config.yml  | limit: 4      | # nothing here | 2  | 2",
+            "/config.yml  | limit: 4      | # nothing here | '' | 4"})
+    @DisplayName("poll(): an empty document removes the setting, which reverts to its default if it has one")
+    void poll_emptyDocument_removesSetting(String path, String accepted, String empty,
+                                           String defaultValue, int expected) throws Exception {
+        respond(accepted, "v1");
+        HttpConfigSource source = openLimits(path, defaultValue);
+
+        respond(empty, "v2");
+        source.poll();
+
+        assertThat(source.getCachedState()).isEmpty();
+        assertThat(source.getLastEtag()).isEqualTo("v2");
+        assertThat(limits.limit).isEqualTo(expected);
     }
 
     // ═══════════════════════════════════════════════════════════════════
