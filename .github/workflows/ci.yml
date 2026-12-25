@@ -42,6 +42,13 @@ jobs:
       - name: Consumer checks (with Actuator)
         run: mvn -B -f consumer-checks/pom.xml clean verify -Pactuator -Dmarz.version="$MARZ_VERSION"
 
+      # The runs above use the Jackson version of the Spring Boot BOM. These use the one the starter declares.
+      - name: Consumer checks (Jackson version of the starter, without and with Actuator)
+        run: |
+          JACKSON_VERSION=$(mvn -q -B help:evaluate -Dexpression=jackson.version -DforceStdout)
+          mvn -B -f consumer-checks/pom.xml clean verify -Dmarz.version="$MARZ_VERSION" -Dapp.jackson.version="$JACKSON_VERSION"
+          mvn -B -f consumer-checks/pom.xml clean verify -Pactuator -Dmarz.version="$MARZ_VERSION" -Dapp.jackson.version="$JACKSON_VERSION"
+
       - name: Upload Coverage Report
         if: matrix.java == '17'
         uses: actions/upload-artifact@v4
