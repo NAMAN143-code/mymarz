@@ -15,6 +15,8 @@ import java.util.Collection;
 import java.util.Collections;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 /**
  * Resolves source URI strings into {@link ConfigSource} instances.
@@ -25,6 +27,8 @@ import java.util.concurrent.ConcurrentHashMap;
 public class ConfigSourceResolver {
 
     private static final Logger log = LoggerFactory.getLogger(ConfigSourceResolver.class);
+
+    private static final Pattern SCHEME = Pattern.compile("[A-Za-z][A-Za-z0-9+.-]*://");
 
     private final ConfigFormatParser parser;
     private final MarzRegistry registry;
@@ -55,7 +59,7 @@ public class ConfigSourceResolver {
 
         // Platform fallback: use defaultSource if configured
         if ("platform".equals(extractScheme(sourceUri)) && defaultSource != null && !defaultSource.isEmpty()) {
-            log.debug("Resolving platform source '{}' via defaultSource '{}'", sourceUri, defaultSource);
+            log.debug("Resolving platform source '{}' via defaultSource '{}'", display(sourceUri), display(defaultSource));
             return resolve(defaultSource);
         }
 
@@ -96,10 +100,13 @@ public class ConfigSourceResolver {
             case "classpath" -> createClasspathSource(uri);
             case "http", "https" -> createHttpSource(uri);
             case "platform" -> {
-                log.warn("Platform source '{}' not available — set marz.default-source or connect to MARZ Platform.", uri);
+                log.warn("Platform source '{}' not available — set marz.default-source or connect to MARZ Platform.", display(uri));
                 yield null;
             }
-            default -> { log.warn("Unsupported source scheme '{}': {}", scheme, uri); yield null; }
+            default -> {
+                log.warn("Unsupported source '{}'. Use file, classpath, http, https or platform.", display(uri));
+                yield null;
+            }
         };
     }
 
@@ -137,7 +144,7 @@ public class ConfigSourceResolver {
                 log.debug("Classpath '{}' resolved to filesystem: {}", uri, fileUri);
                 return resolve(fileUri);
             } catch (Exception e) {
-                log.error("Failed to resolve classpath URI '{}' to filesystem: {}", uri, e.getMessage());
+                log.error("Failed to resolve classpath URI '{}' to filesystem: {}", uri, Redaction.cause(e));
                 return null;
             }
         } else {
@@ -161,6 +168,20 @@ public class ConfigSourceResolver {
     private ConfigSource createHttpSource(String uri) {
         long httpPollSeconds = safetyNetIntervalMs / 1000;
         return new HttpConfigSource(uri, parser, registry, Math.max(1, httpPollSeconds));
+    }
+
+    /**
+     * A source URI that is safe to log. The structure of an unsupported source is unknown and any
+     * part of it may be a credential, so only a well-formed scheme is kept.
+     */
+    private static String display(String uri) {
+        return switch (extractScheme(uri)) {
+            case "file", "classpath", "http", "https", "platform" -> Redaction.uri(uri);
+            default -> {
+                Matcher m = SCHEME.matcher(uri);
+                yield (m.lookingAt() ? m.group() : "") + Redaction.MASK;
+            }
+        };
     }
 
     static String extractScheme(String uri) {

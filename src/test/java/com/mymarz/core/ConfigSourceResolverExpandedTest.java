@@ -1,14 +1,27 @@
 package com.mymarz.core;
 
+import ch.qos.logback.classic.Level;
+import ch.qos.logback.classic.Logger;
 import com.mymarz.source.ConfigFormatParser;
 import com.mymarz.type.TypeCoercer;
+import com.sun.net.httpserver.HttpServer;
 import org.junit.jupiter.api.*;
+import org.junit.jupiter.api.extension.ExtendWith;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
+import org.slf4j.LoggerFactory;
+import org.springframework.boot.test.system.CapturedOutput;
+import org.springframework.boot.test.system.OutputCaptureExtension;
 import org.springframework.context.ApplicationEventPublisher;
 
 import java.io.IOException;
+import java.net.InetAddress;
+import java.net.InetSocketAddress;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.List;
+import java.util.concurrent.CopyOnWriteArrayList;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.Mockito.mock;
@@ -20,6 +33,7 @@ import static org.mockito.Mockito.mock;
  * classpath: resolution (KAN-27), lifecycle management,
  * and StaticConfigSource for JAR resources.
  */
+@ExtendWith(OutputCaptureExtension.class)
 class ConfigSourceResolverExpandedTest {
 
     private MarzRegistry registry;
@@ -74,6 +88,98 @@ class ConfigSourceResolverExpandedTest {
         ConfigSource source = resolver.resolve("platform://marz");
 
         assertThat(source).isNull();
+    }
+
+    // ═══════════════════════════════════════════════════════════════════
+    // DIAGNOSTICS — source URIs can carry credentials
+    // ═══════════════════════════════════════════════════════════════════
+
+    private ConfigSourceResolver resolverWithDefault(String defaultSource) {
+        return new ConfigSourceResolver(new ConfigFormatParser(), registry, new SourceStrategyResolver(),
+                defaultSource, 60_000L);
+    }
+
+    private static ConfigSource resolveAtDebug(ConfigSourceResolver resolver, String uri) {
+        Logger logger = (Logger) LoggerFactory.getLogger(ConfigSourceResolver.class);
+        Level previous = logger.getLevel();
+        logger.setLevel(Level.DEBUG);
+        try {
+            return resolver.resolve(uri);
+        } finally {
+            logger.setLevel(previous);
+        }
+    }
+
+    @Test
+    @DisplayName("the default source is fetched with its full URI and logged without its credentials")
+    void defaultSourceCredentialsAreNotLogged(CapturedOutput output) throws IOException {
+        List<String> queries = new CopyOnWriteArrayList<>();
+        HttpServer server = HttpServer.create(new InetSocketAddress(InetAddress.getLoopbackAddress(), 0), 0);
+        server.createContext("/config.json", exchange -> {
+            queries.add(exchange.getRequestURI().getRawQuery());
+            byte[] body = "{\"limit\": 7}".getBytes();
+            exchange.sendResponseHeaders(200, body.length);
+            exchange.getResponseBody().write(body);
+            exchange.close();
+        });
+        server.start();
+        try {
+            String host = "127.0.0.1:" + server.getAddress().getPort();
+            String uri = "http://user-marker:pass-marker@" + host + "/config.json?token=query-marker#fragment-marker";
+            ConfigSourceResolver resolver = resolverWithDefault(uri);
+
+            ConfigSource source = resolveAtDebug(resolver, "platform://marz");
+            ConfigSource otherQuery = resolver.resolve(uri.replace("query-marker", "query-marker-2"));
+
+            assertThat(source.resolve("limit")).isEqualTo("7");
+            assertThat(source.sourceId()).isEqualTo(uri);
+            assertThat(resolver.resolve(uri)).isSameAs(source);
+            assertThat(otherQuery).isNotSameAs(source);
+            assertThat(queries).containsExactly("token=query-marker", "token=query-marker-2");
+            assertThat(output.getAll())
+                    .contains("Resolving platform source 'platform://marz' via defaultSource 'http://"
+                            + host + "/config.json?***'")
+                    .doesNotContain("-marker");
+        } finally {
+            server.stop(0);
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {
+            "ftp://user-marker:pass-marker@host/c?query-marker#fragment-marker",
+            "user-marker:pass-marker@host/c?query-marker",
+            "user-marker",
+            ":pass-marker",
+            " http://user-marker:pass-marker@host/c",
+            "user-marker/x://pass-marker@host",
+    })
+    @DisplayName("an unsupported source is reported without its text, directly and as the default source")
+    void unsupportedSourceIsNotQuoted(String uri, CapturedOutput output) {
+        assertThat(resolverWithDefault(null).resolve(uri)).isNull();
+        assertThat(resolveAtDebug(resolverWithDefault(uri), "platform://marz")).isNull();
+
+        assertThat(output.getAll())
+                .contains("via defaultSource", "Unsupported source '" + (uri.startsWith("ftp:") ? "ftp://***" : "***") + "'")
+                .doesNotContain("-marker");
+    }
+
+    @Test
+    @DisplayName("an unavailable platform source is reported without credentials")
+    void unavailablePlatformSource(CapturedOutput output) {
+        assertThat(resolverWithDefault(null).resolve("platform://user-marker:pass-marker@marz?query-marker")).isNull();
+
+        assertThat(output.getAll()).contains("Platform source 'platform://marz?***' not available")
+                .doesNotContain("-marker");
+    }
+
+    @Test
+    @DisplayName("a malformed HTTP source is reported without its text")
+    void malformedHttpSource(CapturedOutput output) {
+        ConfigSource source = resolverWithDefault(null).resolve("http:/user-marker:pass-marker@host/c?query-marker");
+
+        assertThat(source.resolve("limit")).isNull();
+        assertThat(output.getAll()).contains("initial load failed for http:***").doesNotContain("-marker");
     }
 
     // ═══════════════════════════════════════════════════════════════════

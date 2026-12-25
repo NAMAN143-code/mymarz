@@ -231,6 +231,8 @@ A change event fires **after** the field holds the new value. If the value canno
 
 For `sensitive = true`, `getOldValue()` and `getNewValue()` return `***`. A listener that needs the real value calls `getUnmaskedNewValue()`; do not log the result. Masking guards against accidents. Keep secrets in a secrets manager.
 
+Startup logs name each field and its key, never the value. HTTP source URLs are logged without user info, query and fragment, but the path is shown, so do not put a token there.
+
 ## Configuration
 
 ```yaml

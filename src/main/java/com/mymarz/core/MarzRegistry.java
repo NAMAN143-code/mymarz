@@ -81,13 +81,9 @@ public class MarzRegistry {
             return bindings;
         });
 
-        if (binding.sensitive()) {
-            log.info("Registered @Marz field: {}.{} key='{}' [SENSITIVE]",
-                    binding.beanClassName(), binding.fieldName(), key);
-        } else {
-            log.info("Registered @Marz field: {}.{} key='{}' value={}",
-                    binding.beanClassName(), binding.fieldName(), key, binding.ref().get());
-        }
+        // Never log the value here: a field registered later can make this setting sensitive.
+        log.info("Registered @Marz field: {}.{} key='{}'",
+                binding.beanClassName(), binding.fieldName(), key);
     }
 
     // ═══════════════════════════════════════════════════════════════════
