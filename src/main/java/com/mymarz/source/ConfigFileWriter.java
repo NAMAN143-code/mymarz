@@ -16,6 +16,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Properties;
+import java.util.stream.IntStream;
 
 /**
  * Writes settings back into a config file. Used only when the application has opted in
@@ -44,20 +45,42 @@ public final class ConfigFileWriter {
      * @throws IOException if the file cannot be read, updated without loss, or replaced
      */
     public int write(Path file, Map<String, String> changes) throws IOException {
+        return update(file, changes, false);
+    }
+
+    /**
+     * Add the given keys to the file, creating it if it does not exist. A key that the file
+     * already contains is left alone, also when it has no value or holds a map or a list.
+     *
+     * @param file     the config file
+     * @param defaults flat dot-notation keys and their raw values
+     * @return the number of settings that were added
+     * @throws IOException if the file cannot be read, updated without loss, or replaced
+     */
+    public int writeMissing(Path file, Map<String, String> defaults) throws IOException {
+        return update(file, defaults, true);
+    }
+
+    private int update(Path file, Map<String, String> changes, boolean onlyMissing) throws IOException {
         // Replace the file a link points to, not the link itself.
         Path target = Files.exists(file) ? file.toRealPath() : file.toAbsolutePath();
         String name = file.toString();
         String before = Files.exists(target) ? Files.readString(target) : "";
 
         Map<String, String> expected = new LinkedHashMap<>(parse(before, name));
+        String format = formatOf(name, before);
+        Object document = onlyMissing ? load(format, before) : null;
         Map<String, String> pending = new LinkedHashMap<>();
         changes.forEach((key, value) -> {
-            if (!value.equals(expected.get(key))) pending.put(key, value);
+            boolean unchanged = onlyMissing
+                    ? expected.containsKey(key) || contains(document, key)
+                    : value.equals(expected.get(key));
+            if (!unchanged) pending.put(key, value);
         });
         if (pending.isEmpty()) return 0;
         expected.putAll(pending);
 
-        String after = switch (formatOf(name, before)) {
+        String after = switch (format) {
             case "json" -> updateJson(before, pending);
             case "properties" -> updateProperties(before, pending);
             default -> updateYaml(before, pending);
@@ -148,6 +171,28 @@ public final class ConfigFileWriter {
     }
 
     // ── Nested documents ────────────────────────────────────────────
+
+    /** The nested form of an accepted document; null when it is blank or has a flat format. */
+    private static Object load(String format, String content) throws IOException {
+        if (content.isBlank() || format.equals("properties")) return null;
+        return format.equals("json") ? JSON.readValue(content, Object.class) : new Yaml().load(content);
+    }
+
+    /** Whether a flat key is present, including one without a value, which the parser leaves out. */
+    private static boolean contains(Object node, String key) {
+        if (node instanceof Map<?, ?> map) {
+            return map.entrySet().stream().anyMatch(e -> contains(String.valueOf(e.getKey()), e.getValue(), key));
+        }
+        if (node instanceof List<?> list) {
+            return IntStream.range(0, list.size()).anyMatch(i -> contains(String.valueOf(i), list.get(i), key));
+        }
+        return false;
+    }
+
+    private static boolean contains(String name, Object child, String key) {
+        return key.equals(name)
+                || (key.startsWith(name + ".") && contains(child, key.substring(name.length() + 1)));
+    }
 
     @SuppressWarnings("unchecked")
     private static Map<Object, Object> asMap(Object node) throws IOException {

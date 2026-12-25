@@ -1,0 +1,337 @@
+package com.mymarz.autoconfigure;
+
+import ch.qos.logback.classic.Level;
+import ch.qos.logback.classic.Logger;
+import com.mymarz.annotation.Marz;
+import com.mymarz.core.MarzRegistry;
+import com.mymarz.source.ConfigFormatParser;
+import com.sun.net.httpserver.HttpServer;
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.DisplayName;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.extension.ExtendWith;
+import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
+import org.junit.jupiter.params.provider.ValueSource;
+import org.slf4j.LoggerFactory;
+import org.springframework.boot.autoconfigure.AutoConfigurations;
+import org.springframework.boot.test.context.runner.ApplicationContextRunner;
+import org.springframework.boot.test.system.CapturedOutput;
+import org.springframework.boot.test.system.OutputCaptureExtension;
+
+import java.io.IOException;
+import java.net.InetAddress;
+import java.net.InetSocketAddress;
+import java.net.URL;
+import java.net.URLClassLoader;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.attribute.BasicFileAttributes;
+import java.util.Map;
+import java.util.jar.JarEntry;
+import java.util.jar.JarOutputStream;
+
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.junit.jupiter.api.Assumptions.assumeFalse;
+
+/** Startup write-back through the auto-configuration: which defaults reach which file. */
+@ExtendWith(OutputCaptureExtension.class)
+class WriteBackTest {
+
+    /** Annotations need constant sources, so the directly bound files have a fixed place. */
+    private static final Path DIRECT = Path.of("target/write-back");
+    private static final String MARKER = "default-marker";
+
+    @TempDir Path dir;
+
+    private final Logger logger = (Logger) LoggerFactory.getLogger("com.mymarz");
+    private Level previousLevel;
+
+    @BeforeEach
+    void setUp() throws IOException {
+        previousLevel = logger.getLevel();
+        logger.setLevel(Level.DEBUG);
+        Files.createDirectories(DIRECT);
+        try (var files = Files.list(DIRECT)) {
+            for (Path file : files.toList()) Files.delete(file);
+        }
+    }
+
+    @AfterEach
+    void tearDown() {
+        logger.setLevel(previousLevel);
+    }
+
+    private static ApplicationContextRunner app(String defaultSource, Class<?>... beans) {
+        ApplicationContextRunner runner = new ApplicationContextRunner()
+                .withConfiguration(AutoConfigurations.of(MarzAutoConfiguration.class))
+                .withPropertyValues("marz.write-back-enabled=true", "marz.default-source=" + defaultSource);
+        for (Class<?> bean : beans) runner = withBean(runner, bean);
+        return runner;
+    }
+
+    private static <T> ApplicationContextRunner withBean(ApplicationContextRunner runner, Class<T> type) {
+        return runner.withBean(type);
+    }
+
+    private static String uri(Path file) {
+        return "file://" + file.toAbsolutePath();
+    }
+
+    private static Map<String, String> read(Path file) throws IOException {
+        return new ConfigFormatParser().parseStrict(Files.readString(file), file.toString());
+    }
+
+    /** A write replaces the file, so an unchanged file key means that there was none. */
+    private static Object identity(Path file) throws IOException {
+        return Files.readAttributes(file, BasicFileAttributes.class).fileKey();
+    }
+
+    // ── Applied defaults ────────────────────────────────────────────
+
+    static class Inherited {
+        @Marz(key = "limit", defaultValue = "5")
+        volatile int limit = 1;
+        @Marz(key = "inherited.only", defaultValue = "5")
+        volatile int only = 1;
+    }
+
+    interface Direct {
+        int valid();
+        int invalid();
+    }
+
+    static class DirectYaml implements Direct {
+        @Marz(key = "limit", source = "file://target/write-back/direct.yml", defaultValue = "7")
+        volatile int valid = 1;
+        @Marz(key = "broken.limit", source = "file://target/write-back/direct.yml", defaultValue = MARKER)
+        volatile int invalid = 3;
+        @Override public int valid() { return valid; }
+        @Override public int invalid() { return invalid; }
+    }
+
+    static class DirectJson implements Direct {
+        @Marz(key = "limit", source = "file://target/write-back/direct.json", defaultValue = "7")
+        volatile int valid = 1;
+        @Marz(key = "broken.limit", source = "file://target/write-back/direct.json", defaultValue = MARKER)
+        volatile int invalid = 3;
+        @Override public int valid() { return valid; }
+        @Override public int invalid() { return invalid; }
+    }
+
+    static class DirectProperties implements Direct {
+        @Marz(key = "limit", source = "file://target/write-back/direct.properties", defaultValue = "7")
+        volatile int valid = 1;
+        @Marz(key = "broken.limit", source = "file://target/write-back/direct.properties", defaultValue = MARKER)
+        volatile int invalid = 3;
+        @Override public int valid() { return valid; }
+        @Override public int invalid() { return invalid; }
+    }
+
+    @ParameterizedTest(name = "{0}")
+    @CsvSource(quoteCharacter = '`', value = {
+            "yml,`keep:\n  text: \"007\"\n`",
+            "json,`{\"keep\": {\"text\": \"007\"}}`",
+            "properties,`keep.text=007\n`"})
+    @DisplayName("each file gains the defaults that were applied from it, once")
+    void appliedDefaults(String extension, String content, CapturedOutput output) throws IOException {
+        Path inherited = Files.writeString(dir.resolve("inherited." + extension), content);
+        Path direct = Files.writeString(DIRECT.resolve("direct." + extension), content);
+        Class<? extends Direct> type = switch (extension) {
+            case "yml" -> DirectYaml.class;
+            case "json" -> DirectJson.class;
+            default -> DirectProperties.class;
+        };
+        ApplicationContextRunner app = app(uri(inherited), Inherited.class, type);
+
+        Object[] written = new Object[2];
+        for (int start = 1; start <= 2; start++) {
+            app.run(context -> {
+                assertThat(context.getBean(Inherited.class).limit).isEqualTo(5);
+                assertThat(context.getBean(Inherited.class).only).isEqualTo(5);
+                assertThat(context.getBean(type).valid()).isEqualTo(7);
+                assertThat(context.getBean(type).invalid()).isEqualTo(3);
+            });
+            assertThat(read(inherited)).containsOnly(Map.entry("keep.text", "007"),
+                    Map.entry("limit", "5"), Map.entry("inherited.only", "5"));
+            assertThat(read(direct)).containsOnly(Map.entry("keep.text", "007"), Map.entry("limit", "7"));
+            if (start == 1) {
+                written[0] = identity(inherited);
+                written[1] = identity(direct);
+            }
+        }
+        assertThat(identity(inherited)).as("no write on restart").isEqualTo(written[0]);
+        assertThat(identity(direct)).as("no write on restart").isEqualTo(written[1]);
+        assertThat(output.getAll()).doesNotContain(MARKER);
+    }
+
+    // ── Sensitive settings ──────────────────────────────────────────
+
+    static class Ordinary {
+        @Marz(key = "token", defaultValue = MARKER)
+        volatile String value;
+    }
+
+    static class OrdinaryDirect {
+        @Marz(key = "token", source = "file://target/write-back/direct.yml", defaultValue = MARKER)
+        volatile String value;
+    }
+
+    static class Careful {
+        @Marz(key = "token", source = "file://target/write-back/../write-back/direct.yml",
+                defaultValue = MARKER, sensitive = true)
+        volatile String value;
+    }
+
+    static class OtherFile {
+        @Marz(key = "token", source = "file://target/write-back/other.yml", defaultValue = MARKER)
+        volatile String value;
+    }
+
+    @ParameterizedTest(name = "sensitive field first: {0}, through a link: {1}")
+    @CsvSource({"true,false", "false,false", "true,true", "false,true"})
+    @DisplayName("one sensitive field keeps the setting out of its file, but not out of another file")
+    void mixedSensitivity(boolean sensitiveFirst, boolean link, CapturedOutput output) throws IOException {
+        String before = "keep: 1   # comment\n";
+        Path direct = Files.writeString(DIRECT.resolve("direct.yml"), before);
+        Path other = Files.writeString(DIRECT.resolve("other.yml"), before);
+        Path inherited = link
+                ? Files.createSymbolicLink(dir.resolve("link.yml"), direct.toAbsolutePath()) : direct;
+        Class<?>[] beans = sensitiveFirst
+                ? new Class<?>[] {Careful.class, Ordinary.class, OrdinaryDirect.class, OtherFile.class}
+                : new Class<?>[] {OtherFile.class, OrdinaryDirect.class, Ordinary.class, Careful.class};
+
+        app(uri(inherited), beans).run(context -> {
+            assertThat(context.getBean(Ordinary.class).value).isEqualTo(MARKER);
+            assertThat(context.getBean(OrdinaryDirect.class).value).isEqualTo(MARKER);
+            assertThat(context.getBean(Careful.class).value).isEqualTo(MARKER);
+            assertThat(context.getBean(OtherFile.class).value).isEqualTo(MARKER);
+            assertThat(context.getBean(MarzRegistry.class).getBindings("token").get(0).sensitive())
+                    .isEqualTo(sensitiveFirst);
+        });
+
+        assertThat(Files.readString(direct)).isEqualTo(before);
+        assertThat(read(other)).containsOnly(Map.entry("keep", "1"), Map.entry("token", MARKER));
+        assertThat(output.getAll()).doesNotContain(MARKER);
+    }
+
+    // ── Files that must not change ──────────────────────────────────
+
+    static class Limit {
+        @Marz(key = "limit", defaultValue = "5")
+        volatile int limit = 3;
+    }
+
+    @ParameterizedTest(name = "{0}: {1}")
+    @CsvSource(quoteCharacter = '`', value = {
+            "a.yml,`limit: value-marker   # present, not a number\n`",
+            "a.yml,`limit:   # present, without a value\n`",
+            "a.yml,`limit: {}\n`",
+            "a.yml,`limit: []\n`",
+            "a.yml,`limit:\n  nested: 1\n`",
+            "a.yml,`other: [value-marker\n`",
+            "a.yml,`null\n`",
+            "a.json,`{\"limit\":\"value-marker\"}`",
+            "a.json,`{\"limit\":null}`",
+            "a.json,`{\"limit\":{}}`",
+            "a.json,`{\"other\":1} value-marker`",
+            "a.properties,`limit=value-marker\n`",
+            "a.properties,`limit=\n`"})
+    @DisplayName("a present key or a rejected document leaves the file as it is")
+    void untouched(String name, String before, CapturedOutput output) throws IOException {
+        Path file = Files.writeString(dir.resolve(name), before);
+        app(uri(file), Limit.class).run(context ->
+                assertThat(context.getBean(Limit.class).limit).isEqualTo(5));
+        assertThat(Files.readString(file)).isEqualTo(before);
+        assertThat(output.getAll()).doesNotContain("value-marker");
+    }
+
+    @Test
+    @DisplayName("a file is not changed or created unless write-back is enabled")
+    void disabled() throws IOException {
+        String before = "keep: 1   # comment\n";
+        Path file = Files.writeString(dir.resolve("a.yml"), before);
+        Path absent = dir.resolve("absent.yml");
+        for (Path source : new Path[] {file, absent}) {
+            new ApplicationContextRunner()
+                    .withConfiguration(AutoConfigurations.of(MarzAutoConfiguration.class))
+                    .withPropertyValues("marz.default-source=" + uri(source))
+                    .withBean(Limit.class)
+                    .run(context -> assertThat(context.getBean(Limit.class).limit).isEqualTo(5));
+        }
+        assertThat(Files.readString(file)).isEqualTo(before);
+        assertThat(absent).doesNotExist();
+    }
+
+    @Test
+    @DisplayName("a read-only file is left alone")
+    void readOnly(CapturedOutput output) throws IOException {
+        String before = "keep: 1   # comment\n";
+        Path file = Files.writeString(dir.resolve("a.yml"), before);
+        assertThat(file.toFile().setWritable(false)).isTrue();
+        // root may write to any file, and then there is no read-only file to test
+        assumeFalse(Files.isWritable(file));
+        app(uri(file), Limit.class).run(context ->
+                assertThat(context.getBean(Limit.class).limit).isEqualTo(5));
+        assertThat(Files.readString(file)).isEqualTo(before);
+        assertThat(output.getAll()).contains("is read-only. Skipping 1 missing key(s)");
+    }
+
+    // ── Sources other than plain files ──────────────────────────────
+
+    @Test
+    @DisplayName("an HTTP source is skipped without logging its credentials")
+    void http(CapturedOutput output) throws IOException {
+        HttpServer server = HttpServer.create(new InetSocketAddress(InetAddress.getLoopbackAddress(), 0), 0);
+        server.createContext("/config.json", exchange -> {
+            byte[] body = "{\"other\": 1}".getBytes();
+            exchange.sendResponseHeaders(200, body.length);
+            exchange.getResponseBody().write(body);
+            exchange.close();
+        });
+        server.start();
+        try {
+            app("http://user-marker:pass-marker@127.0.0.1:" + server.getAddress().getPort()
+                    + "/config.json?token=query-marker", Limit.class).run(context ->
+                    assertThat(context.getBean(Limit.class).limit).isEqualTo(5));
+        } finally {
+            server.stop(0);
+        }
+        assertThat(output.getAll()).contains("skipping HTTP source")
+                .doesNotContain("user-marker", "pass-marker", "query-marker", "wrote");
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"", "classpath:write-back-absent.yml"}) // empty: platform source only
+    @DisplayName("a source that does not resolve is skipped")
+    void unresolved(String defaultSource, CapturedOutput output) {
+        app(defaultSource, Limit.class).run(context ->
+                assertThat(context.getBean(Limit.class).limit).isEqualTo(5));
+        assertThat(output.getAll()).contains("all @Marz keys present").doesNotContain("wrote");
+        assertThat(Path.of("write-back-absent.yml")).doesNotExist();
+    }
+
+    @ParameterizedTest(name = "inside a JAR: {0}")
+    @ValueSource(booleans = {true, false})
+    @DisplayName("a classpath resource is updated only when it is a real file")
+    void classpath(boolean inJar) throws IOException {
+        String before = "keep: 1\n";
+        Path file = Files.writeString(dir.resolve("write-back-resource.yml"), before);
+        Path jar = dir.resolve("resources.jar");
+        try (var out = new JarOutputStream(Files.newOutputStream(jar))) {
+            out.putNextEntry(new JarEntry("write-back-resource.yml"));
+            out.write(before.getBytes());
+        }
+        byte[] jarBefore = Files.readAllBytes(jar);
+        URL location = (inJar ? jar : dir).toUri().toURL();
+        try (var loader = new URLClassLoader(new URL[] {location}, getClass().getClassLoader())) {
+            app("classpath:write-back-resource.yml", Limit.class).withClassLoader(loader).run(context ->
+                    assertThat(context.getBean(Limit.class).limit).isEqualTo(5));
+        }
+        assertThat(read(file)).isEqualTo(inJar ? Map.of("keep", "1") : Map.of("keep", "1", "limit", "5"));
+        assertThat(Files.readAllBytes(jar)).isEqualTo(jarBefore);
+        assertThat(Path.of("write-back-resource.yml")).doesNotExist();
+    }
+}

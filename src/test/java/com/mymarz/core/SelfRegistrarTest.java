@@ -1,9 +1,15 @@
 package com.mymarz.core;
 
+import ch.qos.logback.classic.Level;
+import ch.qos.logback.classic.Logger;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.extension.ExtendWith;
 import org.junit.jupiter.api.io.TempDir;
+import org.slf4j.LoggerFactory;
+import org.springframework.boot.test.system.CapturedOutput;
+import org.springframework.boot.test.system.OutputCaptureExtension;
 
 import java.io.IOException;
 import java.nio.file.Files;
@@ -11,6 +17,7 @@ import java.nio.file.Path;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
+@ExtendWith(OutputCaptureExtension.class)
 class SelfRegistrarTest {
 
     private SelfRegistrar registrar;
@@ -166,5 +173,22 @@ class SelfRegistrarTest {
 
         assertThat(existing).hasContent("a: 1 # comment");
         assertThat(tempDir.resolve("absent.yml")).doesNotExist();
+    }
+
+    @Test
+    @DisplayName("credentials in a skipped source are not logged")
+    void skippedSourceIsRedacted(CapturedOutput output) {
+        Logger logger = (Logger) LoggerFactory.getLogger(SelfRegistrar.class);
+        Level previous = logger.getLevel();
+        logger.setLevel(Level.DEBUG);
+        try {
+            registrar.recordMissing("key", "value-marker", "vault://user-marker:pass-marker@host/path-marker");
+            registrar.recordMissing("key", "value-marker", "platform://user-marker:pass-marker@host");
+            registrar.writeAll();
+        } finally {
+            logger.setLevel(previous);
+        }
+        assertThat(output.getAll()).contains("'vault://***'", "'platform://host'")
+                .doesNotContain("value-marker", "user-marker", "pass-marker", "path-marker");
     }
 }

@@ -73,6 +73,18 @@ class ConfigFileWriterTest {
     }
 
     @Test
+    @DisplayName("defaults fill only keys that the document does not contain")
+    void missingOnly() throws IOException {
+        Path file = file("a.yml", "a.b: 1\nempty:\nsection:\nmap: {x: 1}\nlist: [x, null]\n");
+        Map<String, String> defaults = Map.of("a.b", "9", "empty", "9", "map", "9", "map.x", "9",
+                "list", "9", "list.1", "9", "map.y", "2", "section.z", "3");
+        assertThat(writer.writeMissing(file, defaults)).isEqualTo(2);
+        assertThat(read(file)).containsOnly(Map.entry("a.b", "1"), Map.entry("map.x", "1"),
+                Map.entry("list.0", "x"), Map.entry("map.y", "2"), Map.entry("section.z", "3"));
+        assertThat(writer.writeMissing(file, defaults)).isZero();
+    }
+
+    @Test
     @DisplayName("a broken file or a key that does not fit is refused and the file is untouched")
     void refusals() throws IOException {
         Path broken = file("broken.yml", "a: [1\n");
