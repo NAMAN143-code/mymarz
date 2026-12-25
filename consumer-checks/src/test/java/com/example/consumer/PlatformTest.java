@@ -1,6 +1,7 @@
 package com.example.consumer;
 
 import com.mymarz.annotation.Marz;
+import org.awaitility.Awaitility;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 import org.springframework.boot.autoconfigure.EnableAutoConfiguration;
@@ -10,6 +11,9 @@ import org.springframework.context.annotation.Import;
 import javax.crypto.Mac;
 import javax.crypto.spec.SecretKeySpec;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.time.Duration;
 import java.util.HexFormat;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -68,6 +72,44 @@ class PlatformTest {
             platform.send(update("remote.limit", "6"));
             platform.await("CONFIG_ACK");
             assertThat(settings.remote).isEqualTo(6);
+        }
+    }
+
+    static class Shared {
+        @Marz(key = "shared.token")
+        volatile String ordinary;
+        @Marz(key = "shared.token", source = "file://target/live/platform.yml", sensitive = true)
+        volatile String careful;
+        @Marz(key = "shared.limit")
+        volatile int limit;
+    }
+
+    @EnableAutoConfiguration
+    @Import(Shared.class)
+    static class SharedApp {}
+
+    @Test
+    @DisplayName("an accepted value is not saved to a file where another field marks it sensitive")
+    void sensitiveValueIsNotSaved() throws Exception {
+        Path file = Path.of("target/live/platform.yml");
+        Files.createDirectories(file.getParent());
+        Files.writeString(file, "keep: 1\n");
+        try (FakePlatform platform = new FakePlatform();
+             var context = new SpringApplicationBuilder(SharedApp.class).run(
+                     "--marz.platform.api-key=" + KEY,
+                     "--marz.platform.endpoint=" + platform.endpoint(),
+                     "--marz.default-source=file://" + file,
+                     "--marz.write-back-enabled=true")) {
+            platform.await("\"REGISTER\"");
+            platform.send(update("shared.token", "token-marker"));
+            platform.await("CONFIG_ACK");
+            assertThat(context.getBean(Shared.class).ordinary).isEqualTo("token-marker");
+
+            // Values are saved in order, so the first one has been handled once the second is there.
+            platform.send(update("shared.limit", "5"));
+            Awaitility.await().atMost(Duration.ofSeconds(20))
+                    .untilAsserted(() -> assertThat(Files.readString(file)).contains("limit: 5"));
+            assertThat(Files.readString(file)).contains("keep: 1").doesNotContain("token");
         }
     }
 }
