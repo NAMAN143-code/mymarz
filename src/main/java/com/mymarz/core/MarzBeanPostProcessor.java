@@ -1,6 +1,9 @@
 package com.mymarz.core;
 
 import com.mymarz.annotation.Marz;
+import com.mymarz.type.MarzRangeException;
+import com.mymarz.type.MarzTypeException;
+import com.mymarz.type.NumericRange;
 import com.mymarz.type.TypeCoercer;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -48,7 +51,9 @@ import java.util.concurrent.atomic.AtomicReference;
  * leak — so it is rejected fast with an actionable message. Bindings for destroyed
  * singletons are unregistered via {@link DestructionAwareBeanPostProcessor}.</p>
  *
- * <p>Initial value resolution: config source → defaultValue → field initializer.</p>
+ * <p>Initial value resolution: config source → defaultValue → field initializer. A source value
+ * outside the range declared with {@code min} and {@code max} is skipped like one that cannot be
+ * converted. A range that cannot be used, or a {@code defaultValue} outside it, fails the startup.</p>
  *
  * @since 1.0.0
  */
@@ -234,16 +239,18 @@ public class MarzBeanPostProcessor implements DestructionAwareBeanPostProcessor,
                         bean.getClass().getSimpleName(), field.getName(), safetyNetInterval);
             }
 
+            NumericRange range = resolveRange(bean, field, annotation);
+
             field.setAccessible(true);
             ConfigSource source = resolveSource(annotation);
-            InitialValue initial = resolveInitialValue(bean, field, annotation, source);
+            InitialValue initial = resolveInitialValue(bean, field, annotation, source, range);
             Object initialValue = initial.value();
             field.set(bean, initialValue);
 
             FieldBinding binding = new FieldBinding(bean, bean.getClass().getName(),
                     field.getName(), field, new AtomicReference<>(initialValue), field.getType(),
                     annotation.key(), annotation.source(), annotation.sensitive(), annotation.defaultValue(),
-                    source != null ? source.sourceId() : annotation.source());
+                    source != null ? source.sourceId() : annotation.source(), range);
 
             registry.register(annotation.key(), binding);
 
@@ -253,11 +260,36 @@ public class MarzBeanPostProcessor implements DestructionAwareBeanPostProcessor,
                 selfRegistrar.recordMissing(annotation.key(), annotation.defaultValue(), source.sourceId());
             }
         } catch (IllegalStateException e) {
-            throw e; // Fail-fast: volatile/static/final/scope violations must crash the app
+            throw e; // Fail-fast: volatile/static/final/scope/range violations must crash the app
         } catch (Exception e) {
             log.error("Failed to process @Marz on {}.{}: {}",
                     bean.getClass().getSimpleName(), field.getName(), Redaction.cause(e));
         }
+    }
+
+    /** Check the declared constraints before any source is read, so that a mistake never depends on its content. */
+    private NumericRange resolveRange(Object bean, Field field, Marz annotation) {
+        String name = "@Marz field " + bean.getClass().getSimpleName() + "." + field.getName();
+        NumericRange range;
+        try {
+            range = NumericRange.of(annotation.min(), annotation.max(), field.getType(), typeCoercer);
+        } catch (IllegalArgumentException e) {
+            throw new IllegalStateException(name + " has an invalid range: " + e.getMessage() + ".", e);
+        }
+        if (range == NumericRange.NONE || annotation.defaultValue().isEmpty()) return range;
+
+        boolean usable;
+        try {
+            usable = range.contains(typeCoercer.coerce(annotation.defaultValue(), field.getType()));
+        } catch (MarzTypeException e) {
+            usable = false;
+        }
+        if (!usable) {
+            // The default is not quoted: the field can be sensitive.
+            throw new IllegalStateException(name + " has a defaultValue that is not a permitted number. "
+                    + "Permitted: " + range + ".");
+        }
+        return range;
     }
 
     private ConfigSource resolveSource(Marz annotation) {
@@ -275,12 +307,18 @@ public class MarzBeanPostProcessor implements DestructionAwareBeanPostProcessor,
      */
     private record InitialValue(Object value, boolean fillsMissingKey) {}
 
-    private InitialValue resolveInitialValue(Object bean, Field field, Marz annotation, ConfigSource source) {
+    private InitialValue resolveInitialValue(Object bean, Field field, Marz annotation, ConfigSource source,
+                                             NumericRange range) {
         // 1. Config source
         String raw = source != null ? source.resolve(annotation.key()) : null;
         if (raw != null) {
             try {
-                return new InitialValue(typeCoercer.coerce(raw, field.getType()), false);
+                Object value = typeCoercer.coerce(raw, field.getType());
+                range.check(value);
+                return new InitialValue(value, false);
+            } catch (MarzRangeException e) {
+                log.warn("The value of key '{}' in '{}' is outside the permitted range ({}); using the default",
+                        annotation.key(), Redaction.uri(annotation.source()), range);
             } catch (Exception e) {
                 log.warn("The value of key '{}' in '{}' cannot be converted to {}; using the default",
                         annotation.key(), Redaction.uri(annotation.source()), field.getType().getSimpleName());
@@ -296,7 +334,15 @@ public class MarzBeanPostProcessor implements DestructionAwareBeanPostProcessor,
             }
         }
         // 3. Field initializer
-        try { return new InitialValue(field.get(bean), false); }
+        try {
+            Object initializer = field.get(bean);
+            if (initializer != null && !range.contains(initializer)) {
+                log.warn("{}.{} starts with its field initializer, which is outside the permitted range ({}) "
+                                + "of key '{}'. Declare a defaultValue to avoid this.",
+                        bean.getClass().getSimpleName(), field.getName(), range, annotation.key());
+            }
+            return new InitialValue(initializer, false);
+        }
         catch (Exception e) { return new InitialValue(getTypeDefault(field.getType()), false); }
     }
 
