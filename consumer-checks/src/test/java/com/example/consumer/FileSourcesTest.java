@@ -1,7 +1,9 @@
 package com.example.consumer;
 
 import com.mymarz.annotation.Marz;
+import com.mymarz.core.MarzEvent;
 import com.mymarz.source.ConfigFormatParser;
+import com.mymarz.type.MarzRangeException;
 import org.awaitility.Awaitility;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
@@ -13,6 +15,7 @@ import org.springframework.boot.builder.SpringApplicationBuilder;
 import org.springframework.boot.test.system.CapturedOutput;
 import org.springframework.boot.test.system.OutputCaptureExtension;
 import org.springframework.context.annotation.Import;
+import org.springframework.context.event.EventListener;
 
 import java.io.IOException;
 import java.nio.file.Files;
@@ -146,6 +149,44 @@ class FileSourcesTest {
             eventually(() -> assertThat(limits.marker).isEqualTo(2));
         }
         assertThat(output.getAll()).contains("secret").doesNotContain(SECRET);
+    }
+
+    static class Ranges {
+        @Marz(key = "limit", source = "file://target/live/a.yml", defaultValue = "2", min = "1", max = "10")
+        volatile int limit;
+        @Marz(key = "marker", source = "file://target/live/a.yml")
+        volatile int marker;
+        volatile int rejected;
+
+        @EventListener
+        void onChange(MarzEvent event) {
+            if (event.isFailure() && event.getFailure() instanceof MarzRangeException) rejected++;
+        }
+    }
+
+    @EnableAutoConfiguration
+    @Import(Ranges.class)
+    static class RangesApp {}
+
+    @Test
+    @DisplayName("a value outside the permitted range is rejected at startup and later, and the next valid one applies")
+    void permittedRange() throws IOException {
+        Files.writeString(A, "limit: 11\nmarker: 1\n");
+        try (var context = new SpringApplicationBuilder(RangesApp.class).run()) {
+            Ranges ranges = context.getBean(Ranges.class);
+            assertThat(ranges.limit).isEqualTo(2);
+
+            Files.writeString(A, "limit: 10\nmarker: 2\n");
+            eventually(() -> assertThat(ranges.limit).isEqualTo(10));
+
+            Files.writeString(A, "limit: 0\nmarker: 3\n");
+            eventually(() -> assertThat(ranges.marker).isEqualTo(3));
+            eventually(() -> assertThat(ranges.rejected).isPositive());
+            assertThat(ranges.limit).isEqualTo(10);
+
+            Files.writeString(A, "limit: 1\nmarker: 3\n");
+            eventually(() -> assertThat(ranges.limit).isEqualTo(1));
+        }
     }
 
     // ── Write-back ──────────────────────────────────────────────────

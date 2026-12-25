@@ -57,7 +57,9 @@ public class FileConfigSource implements ConfigSource {
     private final boolean configMapMount;
 
     private volatile Map<String, String> cachedState = Map.of();
-    /** Checksum of the last fully accepted content; 0 until there is one. */
+    /** Keys that failed to apply in the last batch. Another field may have accepted the same value. */
+    private volatile Set<String> pendingKeys = Set.of();
+    /** Checksum of the current content once it is fully accepted; 0 until then. */
     private volatile long lastKnownChecksum;
     /** The failure already reported at WARN, or null while the file loads cleanly. */
     private volatile String reportedFailure;
@@ -305,7 +307,7 @@ public class FileConfigSource implements ConfigSource {
     // SAFETY-NET CRC32 POLL (shared by Mode A and Mode D)
     // ═══════════════════════════════════════════════════════════════════
 
-    private void safetyNetPoll() {
+    void safetyNetPoll() {
         try {
             if (!Files.exists(filePath)) {
                 log.trace("Safety-net poll: file does not exist: {}", filePath);
@@ -353,7 +355,7 @@ public class FileConfigSource implements ConfigSource {
 
             Map<String, String> previousState = cachedState;
             Map<String, String> newState = document.settings();
-            Map<String, String> changedKeys = diff(previousState, newState);
+            Map<String, String> changedKeys = diff(previousState, newState, pendingKeys);
 
             Set<String> failed = Set.of();
             if (!changedKeys.isEmpty()) {
@@ -364,14 +366,16 @@ public class FileConfigSource implements ConfigSource {
                 // cached value so the next detection cycle re-diffs and retries them.
                 failed = registry.onSourceChange(sourceId(), changedKeys);
                 cachedState = advanceCache(previousState, newState, failed);
+                pendingKeys = failed;
             }
 
             if (failed.isEmpty()) {
                 lastKnownChecksum = document.checksum();
             } else {
-                // Leave lastKnownChecksum stale so the safety-net poll sees a
-                // mismatch and re-triggers, retrying the failed keys until they
-                // apply cleanly or the operator fixes the source value.
+                // Forget the checksum so the safety-net poll sees a mismatch and
+                // re-triggers, retrying the failed keys until they apply cleanly or
+                // the operator fixes the source value, also by undoing the change.
+                lastKnownChecksum = 0;
                 log.warn("{} key(s) failed to apply for {} and will be retried: {}",
                         failed.size(), filePath, failed);
             }
@@ -417,6 +421,17 @@ public class FileConfigSource implements ConfigSource {
             }
         }
 
+        return changes;
+    }
+
+    /**
+     * Compute the diff, and include the keys that failed to apply last time even if they are back
+     * at their cached value: a field that accepted the rejected change has to follow.
+     */
+    static Map<String, String> diff(Map<String, String> oldState, Map<String, String> newState,
+                                    Set<String> pendingKeys) {
+        Map<String, String> changes = diff(oldState, newState);
+        pendingKeys.forEach(key -> changes.put(key, newState.get(key)));
         return changes;
     }
 

@@ -1,5 +1,6 @@
 package com.mymarz.core;
 
+import com.mymarz.type.MarzRangeException;
 import com.mymarz.type.TypeCoercer;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -99,11 +100,11 @@ public class MarzRegistry {
      * with a platform source but currently resolve through {@code marz.default-source}.</p>
      *
      * <p><strong>Per-key / per-binding isolation (KAN-98):</strong> a value that cannot be
-     * converted (e.g. {@code "abc"} for an {@code int} key) or written affects only that
-     * binding — every other key and binding in the batch is still applied. A failure publishes
-     * a {@linkplain MarzEvent#failure failure event} and an ERROR log (deduped), and the key is
-     * returned so the calling source can keep it pending and retry it on the next detection
-     * cycle instead of swallowing it permanently.</p>
+     * converted (e.g. {@code "abc"} for an {@code int} key), is outside the declared range or
+     * cannot be written affects only that binding — every other key and binding in the batch is
+     * still applied. A failure publishes a {@linkplain MarzEvent#failure failure event} and an
+     * ERROR log (deduped), and the key is returned so the calling source can keep it pending and
+     * retry it on the next detection cycle instead of swallowing it permanently.</p>
      *
      * <p><strong>Removed-key semantics:</strong> a {@code null} value (key removed
      * from the source) reverts the field to its {@code @Marz(defaultValue)} when one
@@ -208,6 +209,11 @@ public class MarzRegistry {
             coerced = typeCoercer.coerce(raw, binding.targetType());
         } catch (Exception e) {
             throw new ApplyException(ApplyFailure.TYPE_MISMATCH, e);
+        }
+        try {
+            binding.range().check(coerced);
+        } catch (MarzRangeException e) {
+            throw new ApplyException(ApplyFailure.OUT_OF_RANGE, e);
         }
 
         final Object oldValue;

@@ -141,6 +141,7 @@ MARZ automatically selects the best change detection strategy for your environme
     key = "feature.dark-mode.enabled",      // Required: config key to resolve
     source = "file://config/marz.yml",      // Config source URI (default: platform://marz)
     defaultValue = "false",                 // Fallback when the source or key is missing
+    min = "", max = "",                     // Permitted range of a numeric field (default: no limit)
     type = MarzType.INFERRED,               // Type coercion (auto-detected from field)
     description = "Enable dark mode",        // Human-readable label for dashboard
     sensitive = false                       // Mask value in logs, events and platform reports
@@ -153,6 +154,29 @@ Two more attributes are declared but have **no effect yet**: `safetyNetInterval`
 ### Supported Types
 
 `boolean`, `String`, `int`, `long`, `double`, and JSON objects (deserialized via Jackson).
+
+### Permitted range
+
+Declare `min`, `max` or both to reject numbers that would break your application. Both bounds are inclusive.
+
+```java
+@Marz(key = "rate.limit.max-requests", source = "file://config/marz.yml",
+      defaultValue = "100", min = "1", max = "10000")
+private volatile int maxRequests;
+
+@Marz(key = "sampling.ratio", source = "file://config/marz.yml",
+      defaultValue = "0.1", min = "0", max = "1")
+private volatile double samplingRatio;
+
+@Marz(key = "cache.ttl-ms", source = "file://config/marz.yml", defaultValue = "5000", min = "0")
+private volatile long cacheTtlMs;       // no upper bound
+```
+
+- **While the application runs**, a value outside the range is handled like one that cannot be converted: the field keeps its last accepted value, a failure `MarzEvent` is published with a `MarzRangeException`, and the key is retried. Other keys in the same update still apply. The platform receives the reason `OUT_OF_RANGE`.
+- **At startup**, a source value outside the range is logged and the field takes its `defaultValue`, else its field initializer. An initializer outside the range is kept with a warning, so declare a `defaultValue`.
+- **Mistakes in the annotation stop the startup** with an `IllegalStateException`: a bound that is not a number of the field's type, `min` greater than `max`, a `defaultValue` that is not a number in the range, or a bound on a field that is not `int`, `long`, `double` or one of their wrappers.
+
+Bounds are strings so that every `long` can be written exactly. On a `double` field with a bound, `NaN` and infinite values are rejected as well. A field without `min` and `max` accepts the same values as before.
 
 ### Supported Config Sources
 
@@ -174,7 +198,7 @@ Two more attributes are declared but have **no effect yet**: `safetyNetInterval`
 | Key present in source | The source value is applied (and coerced to the field type). |
 | Key missing at startup / source unreachable | The field takes `defaultValue` (if declared), else its field initializer. |
 | Key **removed** from the source at runtime | If `defaultValue` is declared, the field **reverts to it**; otherwise the field **retains its current value**. A removed key never writes `null` to a primitive field. |
-| Value can't be converted (e.g. `"abc"` for an `int`) | The field keeps its value, a failure `MarzEvent` is published, and the key is retried — other keys in the same update still apply. |
+| Value can't be converted (e.g. `"abc"` for an `int`) or is outside the [permitted range](#permitted-range) | The field keeps its value, a failure `MarzEvent` is published, and the key is retried — other keys in the same update still apply. |
 
 MARZ reads your config files and does not change them. To let it add missing keys with their `defaultValue` at startup, set `marz.write-back-enabled: true`. A default is written only if it could be converted and was applied to the field. It goes to the file the field reads, which for a field without its own `source` is `marz.default-source`. A key that is already in the file is never replaced at startup, even if its value cannot be used. A setting is not written if any field bound to it is `sensitive`, or if its fields declare different defaults. Rewriting a YAML file loses its comments.
 
@@ -186,7 +210,7 @@ MARZ reads your config files and does not change them. To let it add missing key
 | **AOP-proxied beans** (`@Transactional`, `@Cacheable`, `@Async`) | Fully supported | MARZ unwraps the proxy and binds the **target** instance, so initial values apply and swaps are visible through proxied methods. No action needed. |
 | **Non-singleton scope** (`prototype`, `request`, `session`) | App fails fast with an actionable message | `@Marz` is supported on **singleton** beans only in this release. Move the field to a singleton, or make the bean a singleton. Support for other scopes (via weak references, so short-lived instances aren't pinned) is planned for a future release. |
 | **Copying a value in a constructor or `@PostConstruct`** | The copy holds the field initializer and never changes | MARZ sets the first value *after* initialization callbacks. Read the field where you use it. A component that copied its settings at startup, such as a connection pool, needs its own code to reconfigure itself, for example in a `MarzEvent` listener. |
-| **Reading a field twice in one operation** | The value can change between the two reads | Copy it to a local variable at the start of the operation, and check its range there. |
+| **Reading a field twice in one operation** | The value can change between the two reads | Copy it to a local variable at the start of the operation. To limit the value itself, declare a [permitted range](#permitted-range). |
 | **Related settings** | Fields are updated one at a time, so a request can see a new value next to an old one | Put settings that must agree in one JSON value bound to one field. |
 | **Kubernetes `subPath` ConfigMap mounts** | The file never updates (a Kubernetes limitation, not MARZ) | Mount the ConfigMap as a **directory** (no `subPath`). See [Running on Kubernetes](#running-on-kubernetes). |
 
@@ -227,7 +251,7 @@ public void onConfigChange(MarzEvent event) {
 }
 ```
 
-A change event fires **after** the field holds the new value. If the value cannot be converted or written, you get a failure event instead and the field keeps its old value. An exception in your listener is logged and does not undo the change.
+A change event fires **after** the field holds the new value. If the value cannot be converted, is outside the permitted range, or cannot be written, you get a failure event instead and the field keeps its old value. An exception in your listener is logged and does not undo the change.
 
 For `sensitive = true`, `getOldValue()` and `getNewValue()` return `***`. A listener that needs the real value calls `getUnmaskedNewValue()`; do not log the result. Masking guards against accidents. Keep secrets in a secrets manager.
 
