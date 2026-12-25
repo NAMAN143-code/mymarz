@@ -6,17 +6,21 @@ import com.mymarz.type.TypeCoercer;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
 import org.springframework.context.ApplicationEventPublisher;
 
 import javax.crypto.Mac;
 import javax.crypto.spec.SecretKeySpec;
 import java.lang.reflect.Field;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.atomic.AtomicReference;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.awaitility.Awaitility.await;
 import static org.mockito.Mockito.*;
 
 class ConfigUpdateHandlerTest {
@@ -80,7 +84,7 @@ class ConfigUpdateHandlerTest {
     @Test
     @DisplayName("CONFIG_UPDATE: valid HMAC + known key → ACK")
     void configUpdateSuccess() throws Exception {
-        registerBinding("feature.enabled", false, boolean.class);
+        TestFields bean = registerBinding("feature.enabled", false, boolean.class);
         String hmac = computeHmac("feature.enabled:true", API_KEY);
 
         String msg = "{\"type\":\"CONFIG_UPDATE\",\"changeId\":\"chg-001\",\"key\":\"feature.enabled\",\"value\":\"true\",\"hmac\":\"" + hmac + "\"}";
@@ -89,6 +93,7 @@ class ConfigUpdateHandlerTest {
         assertThat(response).contains("CONFIG_ACK");
         assertThat(response).contains("chg-001");
         assertThat(response).contains("\"applied\":true");
+        assertThat(bean.testField).isEqualTo(true);
     }
 
     @Test
@@ -138,8 +143,8 @@ class ConfigUpdateHandlerTest {
     @Test
     @DisplayName("CONFIG_SYNC: applies batch changes")
     void configSyncBatch() throws Exception {
-        registerBinding("feature.a", false, boolean.class);
-        registerBinding("rate.limit", 100, int.class);
+        TestFields flag = registerBinding("feature.a", false, boolean.class);
+        TestFields limit = registerBinding("rate.limit", 100, int.class);
 
         String changesBlock = "{\"feature.a\":\"true\",\"rate.limit\":\"500\"}";
         String hmac = computeHmac(changesBlock, API_KEY);
@@ -150,6 +155,86 @@ class ConfigUpdateHandlerTest {
         assertThat(response).contains("CONFIG_ACK");
         assertThat(response).contains("feature.a");
         assertThat(response).contains("rate.limit");
+        assertThat(flag.testField).isEqualTo(true);
+        assertThat(limit.testField).isEqualTo(500);
+    }
+
+    // ═══════════════════════════════════════════════════════════════════
+    // SCOPE AND PERSISTENCE
+    // ═══════════════════════════════════════════════════════════════════
+
+    static class LocalSettings {
+        volatile int limit = 1;
+        volatile boolean flag = false;
+        volatile String token = "old";
+    }
+
+    private LocalSettings bindLocal(Path file) throws Exception {
+        LocalSettings bean = new LocalSettings();
+        for (Field f : LocalSettings.class.getDeclaredFields()) {
+            if (f.isSynthetic()) continue;
+            f.setAccessible(true);
+            registry.register(f.getName(), new FieldBinding(bean, "LocalSettings", f.getName(), f,
+                    new AtomicReference<>(f.get(bean)), f.getType(), f.getName(),
+                    "file://" + file, f.getName().equals("token")));
+        }
+        return bean;
+    }
+
+    private static String sync(String changes) {
+        return "{\"type\":\"CONFIG_SYNC\",\"changes\":" + changes + ",\"hmac\":\"" + computeHmac(changes, API_KEY) + "\"}";
+    }
+
+    @Test
+    @DisplayName("a file-bound setting is refused unless overriding local sources is authorized")
+    void localSourceRefused(@TempDir Path dir) throws Exception {
+        LocalSettings bean = bindLocal(dir.resolve("a.yml"));
+
+        assertThat(handler.onMessage(sync("{\"limit\":\"5\"}"))).contains("SOURCE_NOT_ALLOWED").doesNotContain("CONFIG_ACK");
+        assertThat(bean.limit).isEqualTo(1);
+    }
+
+    @Test
+    @DisplayName("a partly successful sync saves only accepted, non-sensitive values and keeps JSON as JSON")
+    void partialSyncPersistsAcceptedOnly(@TempDir Path dir) throws Exception {
+        Path file = Files.writeString(dir.resolve("a.json"), "{\"limit\": 1, \"token\": \"old\"}");
+        LocalSettings bean = bindLocal(file);
+        ConfigUpdateHandler persisting = new ConfigUpdateHandler(registry, agent, API_KEY, "i", true, true);
+
+        String response = persisting.onMessage(sync("{\"limit\":\"not-a-number\",\"flag\":\"true\",\"token\":\"new-secret\"}"));
+
+        assertThat(response).contains("TYPE_MISMATCH");
+        assertThat(bean.flag).isTrue();
+        assertThat(bean.token).isEqualTo("new-secret");
+        await().untilAsserted(() ->
+                assertThat(Files.readString(file)).contains("\"flag\" : true"));
+        assertThat(Files.readString(file))
+                .startsWith("{").contains("\"limit\" : 1", "\"token\" : \"old\"")
+                .doesNotContain("new-secret", "not-a-number");
+    }
+
+    @Test
+    @DisplayName("write-back is off by default: the file is not touched")
+    void noPersistenceByDefault(@TempDir Path dir) throws Exception {
+        Path file = Files.writeString(dir.resolve("a.yml"), "limit: 1\n");
+        LocalSettings bean = bindLocal(file);
+
+        new ConfigUpdateHandler(registry, agent, API_KEY, "i", true, false).onMessage(sync("{\"limit\":\"5\"}"));
+
+        assertThat(bean.limit).isEqualTo(5);
+        Thread.sleep(200); // a write would happen on another thread
+        assertThat(file).hasContent("limit: 1");
+    }
+
+    @Test
+    @DisplayName("a field write that fails is answered with a NACK")
+    void failedWriteIsNacked() throws Exception {
+        Field field = TestFields.class.getDeclaredField("testField");
+        registry.register("k", new FieldBinding(new Object(), "WrongBean", "testField", field,
+                new AtomicReference<>(1), int.class, "k", "platform://marz", false));
+
+        assertThat(handler.onMessage(sync("{\"k\":\"2\"}"))).contains("WRITE_FAILED").doesNotContain("CONFIG_ACK");
+        assertThat(registry.getStateSnapshot().get("k").value()).isEqualTo(1);
     }
 
     // ═══════════════════════════════════════════════════════════════════
@@ -190,14 +275,18 @@ class ConfigUpdateHandlerTest {
     // HELPERS
     // ═══════════════════════════════════════════════════════════════════
 
-    private void registerBinding(String key, Object value, Class<?> type) throws Exception {
+    private TestFields registerBinding(String key, Object value, Class<?> type) throws Exception {
+        TestFields fields = new TestFields();
+        fields.testField = value;
         Field field = TestFields.class.getDeclaredField("testField");
+        field.setAccessible(true); // as the BeanPostProcessor does
         FieldBinding binding = new FieldBinding(
-                this, "TestBean", "testField", field,
+                fields, "TestBean", "testField", field,
                 new AtomicReference<>(value), type, key,
-                "file:///config.yml", false
+                "platform://marz", false
         );
         registry.register(key, binding);
+        return fields;
     }
 
     private static String computeHmac(String payload, String secret) {

@@ -229,48 +229,61 @@ public class MarzBeanPostProcessor implements DestructionAwareBeanPostProcessor,
             long safetyNetInterval = annotation.safetyNetInterval();
             if (safetyNetInterval > 0 && safetyNetInterval < 500) {
                 log.warn("@Marz field {}.{} has safetyNetInterval={}ms which is below the 500ms minimum. "
-                        + "Clamped to 500ms to prevent polling storms.",
+                        + "The setting currently has no effect.",
                         bean.getClass().getSimpleName(), field.getName(), safetyNetInterval);
             }
 
             field.setAccessible(true);
-            Object initialValue = resolveInitialValue(bean, field, annotation);
+            ConfigSource source = resolveSource(annotation);
+            Object initialValue = resolveInitialValue(bean, field, annotation, source);
             field.set(bean, initialValue);
 
             FieldBinding binding = new FieldBinding(bean, bean.getClass().getName(),
                     field.getName(), field, new AtomicReference<>(initialValue), field.getType(),
-                    annotation.key(), annotation.source(), annotation.sensitive(), annotation.defaultValue());
+                    annotation.key(), annotation.source(), annotation.sensitive(), annotation.defaultValue(),
+                    source != null ? source.sourceId() : annotation.source());
 
             registry.register(annotation.key(), binding);
         } catch (IllegalStateException e) {
             throw e; // Fail-fast: volatile/static/final/scope violations must crash the app
         } catch (Exception e) {
             log.error("Failed to process @Marz on {}.{}: {}",
-                    bean.getClass().getSimpleName(), field.getName(), e.getMessage(), e);
+                    bean.getClass().getSimpleName(), field.getName(), Redaction.cause(e));
         }
     }
 
-    private Object resolveInitialValue(Object bean, Field field, Marz annotation) {
+    private ConfigSource resolveSource(Marz annotation) {
+        if (sourceResolver == null) return null;
+        try {
+            return sourceResolver.resolve(annotation.source());
+        } catch (Exception e) {
+            log.warn("Failed to open source '{}': {}", Redaction.uri(annotation.source()), Redaction.cause(e));
+            return null;
+        }
+    }
+
+    private Object resolveInitialValue(Object bean, Field field, Marz annotation, ConfigSource source) {
         // 1. Config source
-        if (sourceResolver != null) {
+        String raw = source != null ? source.resolve(annotation.key()) : null;
+        if (raw != null) {
             try {
-                ConfigSource source = sourceResolver.resolve(annotation.source());
-                if (source != null) {
-                    String raw = source.resolve(annotation.key());
-                    if (raw != null) return typeCoercer.coerce(raw, field.getType());
-                }
+                return typeCoercer.coerce(raw, field.getType());
             } catch (Exception e) {
-                log.warn("Failed to resolve key '{}' from '{}': {}", annotation.key(), annotation.source(), e.getMessage());
+                log.warn("The value of key '{}' in '{}' cannot be converted to {}; using the default",
+                        annotation.key(), Redaction.uri(annotation.source()), field.getType().getSimpleName());
             }
         }
-        // 2. defaultValue — key was missing from source, record it
+        // 2. defaultValue
         String dv = annotation.defaultValue();
         if (dv != null && !dv.isEmpty()) {
-            if (selfRegistrar != null) {
+            if (selfRegistrar != null && source != null && raw == null && !annotation.sensitive()) {
                 selfRegistrar.recordMissing(annotation.key(), dv, annotation.source());
             }
             try { return typeCoercer.coerce(dv, field.getType()); }
-            catch (Exception e) { log.warn("Failed to coerce defaultValue '{}': {}", dv, e.getMessage()); }
+            catch (Exception e) {
+                log.warn("The defaultValue of key '{}' cannot be converted to {}",
+                        annotation.key(), field.getType().getSimpleName());
+            }
         }
         // 3. Field initializer
         try { return field.get(bean); }

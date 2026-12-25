@@ -17,7 +17,7 @@ class SelfRegistrarTest {
 
     @BeforeEach
     void setUp() {
-        registrar = new SelfRegistrar();
+        registrar = new SelfRegistrar(true);
     }
 
     @Test
@@ -153,5 +153,18 @@ class SelfRegistrarTest {
         String content = Files.readString(configFile);
         assertThat(content).contains("feature");
         assertThat(content).contains("rate");
+    }
+
+    @Test
+    @DisplayName("write-back is off unless it is asked for")
+    void offByDefault(@TempDir Path tempDir) throws IOException {
+        Path existing = Files.writeString(tempDir.resolve("config.yml"), "a: 1 # comment\n");
+        SelfRegistrar byDefault = new SelfRegistrar();
+        byDefault.recordMissing("b", "2", "file://" + existing);
+        byDefault.recordMissing("b", "2", "file://" + tempDir.resolve("absent.yml"));
+        byDefault.writeAll();
+
+        assertThat(existing).hasContent("a: 1 # comment");
+        assertThat(tempDir.resolve("absent.yml")).doesNotExist();
     }
 }

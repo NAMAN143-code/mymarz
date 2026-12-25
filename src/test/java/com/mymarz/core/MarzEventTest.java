@@ -46,13 +46,15 @@ class MarzEventTest {
     }
 
     @Test
-    void sensitiveEvent_stillExposesRawValuesViaGetters() {
-        // Getters expose real values — the masking is only for toString()/logging
+    void sensitiveEvent_exposesRawValuesOnlyThroughUnmaskedGetters() {
+        // Real values have to be asked for by name, so logging an event cannot leak them
         MarzEvent event = new MarzEvent(this, "secrets.key",
                 "old-val", "new-val", "file:///config.yml", true);
 
-        assertThat(event.getOldValue()).isEqualTo("old-val");
-        assertThat(event.getNewValue()).isEqualTo("new-val");
+        assertThat(event.getUnmaskedOldValue()).isEqualTo("old-val");
+        assertThat(event.getUnmaskedNewValue()).isEqualTo("new-val");
+        assertThat(event.getOldValue()).isEqualTo("***");
+        assertThat(event.getNewValue()).isEqualTo("***");
     }
 
     @Test

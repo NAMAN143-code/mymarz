@@ -1,6 +1,7 @@
 package com.mymarz.platform;
 
 import com.mymarz.autoconfigure.MarzProperties;
+import com.mymarz.core.Redaction;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -12,6 +13,7 @@ import java.util.List;
 import java.util.concurrent.*;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Supplier;
 
 /**
  * Outbound WebSocket client connecting to the MARZ Platform.
@@ -34,7 +36,8 @@ public class PlatformAgent {
     private static final long INITIAL_BACKOFF_MS = 5_000L;
 
     private final MarzProperties.Platform config;
-    private final List<PlatformMessageHandler> handlers;
+    private final Supplier<List<PlatformMessageHandler>> handlerSupplier;
+    private volatile List<PlatformMessageHandler> handlers = List.of();
     private final HttpClient httpClient;
 
     private final AtomicReference<WebSocket> webSocketRef = new AtomicReference<>();
@@ -52,8 +55,16 @@ public class PlatformAgent {
     }
 
     public PlatformAgent(MarzProperties.Platform config, List<PlatformMessageHandler> handlers) {
+        this(config, () -> handlers != null ? handlers : List.of());
+    }
+
+    /**
+     * @param handlerSupplier looked up once, in {@link #start()}. Handlers need the agent to
+     *                        send their messages, so the agent cannot need them to be created.
+     */
+    public PlatformAgent(MarzProperties.Platform config, Supplier<List<PlatformMessageHandler>> handlerSupplier) {
         this.config = config;
-        this.handlers = handlers != null ? handlers : List.of();
+        this.handlerSupplier = handlerSupplier;
         this.httpClient = HttpClient.newBuilder()
                 .connectTimeout(java.time.Duration.ofSeconds(10))
                 .build();
@@ -66,13 +77,14 @@ public class PlatformAgent {
     public void start() {
         if (shutdownRequested) return;
 
+        handlers = handlerSupplier.get();
         reconnectScheduler = Executors.newSingleThreadScheduledExecutor(r -> {
             Thread t = new Thread(r, "marz-platform-agent");
             t.setDaemon(true);
             return t;
         });
 
-        log.info("MARZ Platform Agent starting — connecting to {}", config.getEndpoint());
+        log.info("MARZ Platform Agent starting — connecting to {}", Redaction.uri(config.getEndpoint()));
         connectAsync();
     }
 
@@ -92,6 +104,7 @@ public class PlatformAgent {
             } catch (Exception e) {
                 log.debug("WebSocket close interrupted: {}", e.getMessage());
             }
+            notifyDisconnected();
         }
 
         if (reconnectScheduler != null && !reconnectScheduler.isShutdown()) {
@@ -102,12 +115,17 @@ public class PlatformAgent {
     }
 
     /**
-     * Send a text message to the platform.
+     * Send a text message to the platform. One message is sent at a time, because a
+     * WebSocket rejects a send that overlaps another.
+     *
+     * <p>A failed send ends the connection and starts a reconnect. The JDK client does not
+     * report a connection that the peer closes while a message is being handled, so the next
+     * heartbeat is what notices it.</p>
      *
      * @param message JSON text to send
      * @return true if sent successfully, false if not connected
      */
-    public boolean send(String message) {
+    public synchronized boolean send(String message) {
         WebSocket ws = webSocketRef.get();
         if (ws == null || stateRef.get() != ConnectionState.CONNECTED) {
             log.debug("Cannot send — not connected to platform");
@@ -120,7 +138,13 @@ public class PlatformAgent {
                     .join();
             return true;
         } catch (Exception e) {
-            log.warn("Failed to send message to platform: {}", e.getMessage());
+            log.warn("Failed to send message to platform: {}", Redaction.cause(e));
+            ws.abort();
+            ScheduledExecutorService scheduler = reconnectScheduler;
+            if (scheduler != null && !scheduler.isShutdown()) {
+                // Not on this thread: it may be the heartbeat, which disconnecting stops.
+                scheduler.execute(() -> onDisconnect(ws, 1006, "send failed"));
+            }
             return false;
         }
     }
@@ -172,14 +196,14 @@ public class PlatformAgent {
         stateRef.set(ConnectionState.CONNECTED);
         consecutiveFailures.set(0);
 
-        log.info("Connected to MARZ Platform at {}", config.getEndpoint());
+        log.info("Connected to MARZ Platform at {}", Redaction.uri(config.getEndpoint()));
 
         // Notify handlers (REGISTER payload, etc.)
         for (PlatformMessageHandler handler : handlers) {
             try {
                 handler.onConnect();
             } catch (Exception e) {
-                log.error("Handler onConnect failed: {}", e.getMessage(), e);
+                log.error("Handler onConnect failed: {}", Redaction.cause(e));
             }
         }
     }
@@ -190,23 +214,16 @@ public class PlatformAgent {
 
         long backoff = calculateBackoff(failures);
         log.warn("Platform connection failed (attempt #{}): {}. Retrying in {}ms",
-                failures, ex.getMessage(), backoff);
+                failures, Redaction.cause(ex), backoff);
 
         scheduleReconnect(backoff);
     }
 
-    private void onDisconnect(int statusCode, String reason) {
-        webSocketRef.set(null);
+    private void onDisconnect(WebSocket ws, int statusCode, String reason) {
+        // The same loss can be seen by the listener and by a failed send; handle it once.
+        if (!webSocketRef.compareAndSet(ws, null)) return;
         stateRef.set(ConnectionState.DISCONNECTED);
-
-        // Notify handlers
-        for (PlatformMessageHandler handler : handlers) {
-            try {
-                handler.onDisconnect();
-            } catch (Exception e) {
-                log.error("Handler onDisconnect failed: {}", e.getMessage(), e);
-            }
-        }
+        notifyDisconnected();
 
         if (!shutdownRequested && statusCode != WebSocket.NORMAL_CLOSURE) {
             int failures = consecutiveFailures.incrementAndGet();
@@ -214,6 +231,16 @@ public class PlatformAgent {
             log.warn("Platform disconnected (code={}, reason='{}'). Reconnecting in {}ms",
                     statusCode, reason, backoff);
             scheduleReconnect(backoff);
+        }
+    }
+
+    private void notifyDisconnected() {
+        for (PlatformMessageHandler handler : handlers) {
+            try {
+                handler.onDisconnect();
+            } catch (Exception e) {
+                log.error("Handler onDisconnect failed: {}", Redaction.cause(e));
+            }
         }
     }
 
@@ -262,7 +289,7 @@ public class PlatformAgent {
                             send(response);
                         }
                     } catch (Exception e) {
-                        log.error("Handler failed processing message: {}", e.getMessage(), e);
+                        log.error("Handler failed processing message: {}", Redaction.cause(e));
                     }
                 }
             }
@@ -281,14 +308,14 @@ public class PlatformAgent {
         @Override
         public CompletionStage<?> onClose(WebSocket webSocket, int statusCode, String reason) {
             log.debug("WebSocket onClose: code={}, reason='{}'", statusCode, reason);
-            onDisconnect(statusCode, reason);
+            onDisconnect(webSocket, statusCode, reason);
             return null;
         }
 
         @Override
         public void onError(WebSocket webSocket, Throwable error) {
-            log.warn("WebSocket error: {}", error.getMessage());
-            onDisconnect(1006, error.getMessage());
+            log.warn("WebSocket error: {}", Redaction.cause(error));
+            onDisconnect(webSocket, 1006, Redaction.cause(error));
         }
     }
 }
