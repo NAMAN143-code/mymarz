@@ -15,6 +15,7 @@ import java.time.Duration;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.*;
+import java.util.regex.Pattern;
 
 /**
  * Config source backed by an HTTP(S) endpoint (Mode C).
@@ -33,6 +34,12 @@ public class HttpConfigSource implements ConfigSource {
     static final int MAX_CONSECUTIVE_FAILURES = 5;
     static final long MAX_BACKOFF_MS = 60_000L;
     static final Duration HTTP_TIMEOUT = Duration.ofSeconds(10);
+
+    /**
+     * The start of an HTML or XML page: a tag, comment, doctype or XML declaration, after an
+     * optional byte order mark. A leading YAML merge key ({@code <<:}) does not match.
+     */
+    private static final Pattern MARKUP = Pattern.compile("\\uFEFF?\\s*<[A-Za-z!?]");
 
     private final String uri;
     /** The URI without credentials, for logs. */
@@ -164,6 +171,11 @@ public class HttpConfigSource implements ConfigSource {
     private Map<String, String> parseBody(String body) {
         if (body.isBlank() && !cachedState.isEmpty()) {
             throw new ConfigParseException("the response is blank (to remove every setting, return {})");
+        }
+        // Proxies and login pages can answer 200 with a page that is, by accident, valid YAML or
+        // .properties. The Content-Type is not used, because many servers send text/html by default.
+        if (MARKUP.matcher(body).lookingAt()) {
+            throw new ConfigParseException("the response is an HTML or XML page");
         }
         return Map.copyOf(parser.parseStrict(body, uri));
     }

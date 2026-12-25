@@ -9,6 +9,7 @@ import org.junit.jupiter.api.*;
 import org.junit.jupiter.api.extension.ExtendWith;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.ArgumentCaptor;
 import org.springframework.boot.test.system.CapturedOutput;
 import org.springframework.boot.test.system.OutputCaptureExtension;
@@ -296,6 +297,66 @@ class HttpConfigSourcePollTest {
         assertThat(ifNoneMatch.get()).isNull();
         assertThat(limits.limit).isEqualTo(7);
         assertThat(source.getLastEtag()).isEqualTo("v1");
+    }
+
+    @ParameterizedTest
+    @CsvSource(delimiter = '|', value = {
+            "/config            | <html><a href=\"/s3cr3t\">down</a></html>",
+            "/config            | <p style=\"color: red\">s3cr3t</p>",
+            "/config            | <!DOCTYPE html><html lang=\"en\">s3cr3t</html>",
+            "/config            | <!-- s3cr3t --><html lang=\"en\"></html>",
+            "/config            | <?xml version=\"1.0\"?><Error>s3cr3t</Error>",
+            "/config            | '\n  <html lang=\"en\">s3cr3t</html>'",
+            "/config            | '\uFEFF<html lang=\"en\">s3cr3t</html>'",
+            "/config.properties | <html><body>s3cr3t</body></html>",
+            "/config.yml        | <p style=\"color: red\">s3cr3t</p>"})
+    @DisplayName("poll(): an HTML or XML page sent with status 200 does not remove settings")
+    void poll_markupPage_preservesAcceptedState(String path, String page, CapturedOutput output) throws Exception {
+        String accepted = path.endsWith(".properties") ? "limit=4" : "limit: 4";
+        respond(accepted, "v1");
+        HttpConfigSource source = openLimits(path, "2");
+
+        respond(page, "page");
+        source.poll();
+        assertThat(limits.limit).isEqualTo(4);
+        assertThat(source.getCachedState()).containsExactly(Map.entry("limit", "4"));
+        assertThat(source.getLastEtag()).isEqualTo("v1");
+        assertThat(source.getConsecutiveFailures()).isEqualTo(1);
+        assertThat(output.getAll()).contains("was not accepted").doesNotContain("s3cr3t");
+        verifyNoInteractions(publisher);
+
+        respond(accepted.replace('4', '7'), "v2");
+        source.poll();
+        assertThat(ifNoneMatch.get()).isEqualTo("v1");
+        assertThat(limits.limit).isEqualTo(7);
+        assertThat(source.getLastEtag()).isEqualTo("v2");
+    }
+
+    @Test
+    @DisplayName("an HTML page at startup is not loaded, and the next valid document applies")
+    void initialLoad_markupPage_recovers() throws Exception {
+        respond("<html><a href=\"/\">down</a></html>", "page");
+        HttpConfigSource source = openLimits("/config", "2");
+        assertThat(source.getCachedState()).isEmpty();
+        assertThat(source.getLastEtag()).isNull();
+
+        respond("limit=7", "v1");
+        source.poll();
+        assertThat(limits.limit).isEqualTo(7);
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"limit=7\nbanner=<b>hi</b>\n", "limit: 7\nbanner: <b>hi</b>\n", "<<: {limit: 7}\n"})
+    @DisplayName("poll(): markup inside a value, and a leading YAML merge key, are accepted")
+    void poll_markupInsideDocument_isAccepted(String document) throws Exception {
+        respond("limit=4", "v1");
+        HttpConfigSource source = openLimits("/config", "2");
+
+        respond(document, "v2");
+        source.poll();
+
+        assertThat(limits.limit).isEqualTo(7);
+        assertThat(source.getLastEtag()).isEqualTo("v2");
     }
 
     @ParameterizedTest

@@ -116,6 +116,7 @@ We have not published benchmarks yet. Measure with your own file sizes and platf
 |----------------|--------------|
 | Missing, unreadable, or an HTTP error | Every field keeps its value. MARZ keeps retrying. |
 | Malformed, followed by extra content, or its root is not a map (an explicit `null` included) | Every field keeps its value. The log names the position of the error, not the content. |
+| An HTML or XML page from an HTTP source | Every field keeps its value, even if the status is 200. Proxies and login pages can answer in place of the config server. |
 | Blank, after it had settings | Every field keeps its value, because a blank file is usually one that is still being written. |
 | Valid, without a key it used to have | That key is removed: see [removed keys](#default-values--removed-keys). |
 
