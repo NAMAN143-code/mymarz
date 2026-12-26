@@ -332,6 +332,8 @@ While connected, the agent sends the host name and IP address, the application n
 
 Your code reads a `volatile` field, without locks. Writes come from background threads: each source processes its changes one at a time, and competing writes to one field are serialized with a lock, so the field, the event and the reported state agree. There is no transaction across fields.
 
+When Spring destroys a bean, MARZ stops writing to its fields before the bean's destroy methods run, also when an update is in progress. The other beans still receive that update.
+
 ## Core Components
 
 | Component | Responsibility |

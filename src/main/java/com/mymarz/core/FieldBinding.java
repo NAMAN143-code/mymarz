@@ -28,7 +28,7 @@ import java.util.concurrent.atomic.AtomicReference;
  * @param fieldName     e.g., "newCheckoutEnabled" (for logging)
  * @param field         the volatile {@link Field} on the bean — written via reflection on swap
  * @param ref           last value written to the field, for duplicate checks and state snapshots (not the read path);
- *                      also the lock that serializes writes to this binding
+ *                      also the lock that serializes writes to this binding and its removal
  * @param targetType    e.g., boolean.class, String.class, int.class
  * @param key           e.g., "feature.newCheckout.enabled"
  * @param sourceUri     the source as declared, e.g., "file:///etc/myapp/config.yml"
