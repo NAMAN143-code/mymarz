@@ -1,6 +1,7 @@
 package com.mymarz.platform;
 
 import com.mymarz.core.FieldBinding;
+import com.mymarz.core.MarzEvent;
 import com.mymarz.core.MarzRegistry;
 import com.mymarz.type.NumericRange;
 import com.mymarz.type.TypeCoercer;
@@ -19,8 +20,10 @@ import java.lang.reflect.Field;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 
@@ -243,12 +246,13 @@ class ConfigUpdateHandlerTest {
                 .doesNotContain("new-secret", "not-a-number");
     }
 
-    private void bind(String name, boolean sensitive, String declaredSource, Path file) throws Exception {
+    private LocalSettings bind(String name, boolean sensitive, String declaredSource, Path file) throws Exception {
         LocalSettings bean = new LocalSettings();
         Field field = LocalSettings.class.getDeclaredField(name);
         field.setAccessible(true);
         registry.register(name, new FieldBinding(bean, "LocalSettings", name, field,
                 new AtomicReference<>(field.get(bean)), field.getType(), name, declaredSource, sensitive, "", "file:" + file));
+        return bean;
     }
 
     @ParameterizedTest(name = "sensitive field first: {0}, through a link: {1}, in the same file: {2}")
@@ -321,6 +325,138 @@ class ConfigUpdateHandlerTest {
         assertTokenIsNotSaved(file);
         assertThat(replaced).isTrue();
         assertThat(registry.getBindings("token")).hasSize(1);
+    }
+
+    // ── Fields replaced while a change is pending ───────────────────
+
+    /** Remove every field of the setting, then register a new, ordinary one. */
+    private LocalSettings replaceToken(Path file) {
+        List.copyOf(registry.getBindings("token")).forEach(b -> registry.unregister(b.bean()));
+        assertThat(registry.getBindings("token")).isEmpty();
+        return bindToken(false, file);
+    }
+
+    private LocalSettings bindToken(boolean sensitive, Path file) {
+        try {
+            return bind("token", sensitive, "platform://marz", file);
+        } catch (Exception e) {
+            throw new AssertionError(e);
+        }
+    }
+
+    private static String update(String key, String value) {
+        return "{\"type\":\"CONFIG_UPDATE\",\"changeId\":\"c\",\"key\":\"" + key + "\",\"value\":\"" + value
+                + "\",\"hmac\":\"" + computeHmac(key + ":" + value, API_KEY) + "\"}";
+    }
+
+    /** Files are written one after the other, so once the flag is saved, the token has been dealt with too. */
+    private void sendTokenAndFlag(boolean inOneBatch, Path file) {
+        ConfigUpdateHandler persisting = new ConfigUpdateHandler(registry, agent, API_KEY, "i", false, true);
+        if (inOneBatch) {
+            assertThat(persisting.onMessage(sync("{\"flag\":\"true\",\"token\":\"synthetic-secret\"}")))
+                    .doesNotContain("NACK");
+        } else {
+            assertThat(persisting.onMessage(update("token", "synthetic-secret"))).contains("CONFIG_ACK");
+            assertThat(persisting.onMessage(update("flag", "true"))).contains("CONFIG_ACK");
+        }
+        await().untilAsserted(() -> assertThat(Files.readString(file)).contains("flag: true"));
+    }
+
+    @ParameterizedTest(name = "one batch: {0}, sensitive when received: {1}")
+    @CsvSource({"true,false", "false,false", "true,true", "false,true"})
+    @DisplayName("a value that was masked while it was applied is not saved after its fields are replaced")
+    void maskedWhileApplied(boolean inOneBatch, boolean sensitiveWhenReceived, @TempDir Path dir) throws Exception {
+        Path file = Files.writeString(dir.resolve("a.yml"), "keep: 1\n");
+        AtomicBoolean joined = new AtomicBoolean(sensitiveWhenReceived);
+        AtomicReference<LocalSettings> replacement = new AtomicReference<>();
+        List<MarzEvent> events = new ArrayList<>();
+        registry = new MarzRegistry(e -> {
+            MarzEvent event = (MarzEvent) e;
+            if (!event.getKey().equals("token")) return;
+            events.add(event);
+            if (replacement.get() == null) replacement.set(replaceToken(file));
+        }, new TypeCoercer() {
+            @Override
+            public Object coerce(String raw, Class<?> type) {
+                if ("synthetic-secret".equals(raw) && joined.compareAndSet(false, true)) bindToken(true, file);
+                return super.coerce(raw, type);
+            }
+        });
+        bind("flag", false, "platform://marz", file);
+        bind("token", false, "platform://marz", file);
+        if (sensitiveWhenReceived) bind("token", true, "platform://marz", file);
+
+        sendTokenAndFlag(inOneBatch, file);
+
+        assertThat(file).hasContent("keep: 1\nflag: true");
+        assertThat(replacement.get().token).isEqualTo("old");
+        assertThat(events).singleElement().satisfies(e -> {
+            assertThat(e.getNewValue()).isEqualTo("***");
+            assertThat(e.toString()).doesNotContain("synthetic-secret");
+        });
+    }
+
+    @ParameterizedTest(name = "one batch: {0}, a sensitive field joins first: {1}")
+    @CsvSource({"true,false", "false,false", "true,true", "false,true"})
+    @DisplayName("a value is not saved when its fields are replaced just before the file is written")
+    void replacedBeforeWrite(boolean inOneBatch, boolean sensitiveJoins, @TempDir Path dir) throws Exception {
+        Path file = Files.writeString(dir.resolve("a.yml"), "keep: 1\n");
+        AtomicReference<LocalSettings> replacement = new AtomicReference<>();
+        registry = new MarzRegistry(mock(ApplicationEventPublisher.class), new TypeCoercer()) {
+            @Override
+            public Set<String> getSensitiveSources(String key) {
+                Set<String> sources = super.getSensitiveSources(key);
+                if (key.equals("token") && replacement.get() == null
+                        && Thread.currentThread().getName().equals("marz-cold-path")) {
+                    if (sensitiveJoins) bindToken(true, file);
+                    replacement.set(replaceToken(file));
+                }
+                return sources;
+            }
+        };
+        bind("flag", false, "platform://marz", file);
+        LocalSettings original = bind("token", false, "platform://marz", file);
+
+        sendTokenAndFlag(inOneBatch, file);
+
+        assertThat(original.token).isEqualTo("synthetic-secret");
+        assertThat(replacement.get()).isNotNull();
+        assertThat(file).hasContent("keep: 1\nflag: true");
+    }
+
+    @Test
+    @DisplayName("an ordinary value is saved while one of the fields that received it remains")
+    void savedForRemainingField(@TempDir Path dir) throws Exception {
+        Path file = Files.writeString(dir.resolve("a.yml"), "keep: 1\n");
+        AtomicReference<LocalSettings> removed = new AtomicReference<>();
+        registry = new MarzRegistry(e -> registry.unregister(removed.get()), new TypeCoercer());
+        bind("flag", false, "platform://marz", file);
+        removed.set(bind("token", false, "platform://marz", file));
+        LocalSettings remaining = bind("token", false, "platform://marz", file);
+
+        sendTokenAndFlag(true, file);
+
+        assertThat(remaining.token).isEqualTo("synthetic-secret");
+        assertThat(removed.get().token).isEqualTo("old");
+        assertThat(Files.readString(file)).contains("keep: 1", "token: synthetic-secret");
+    }
+
+    @Test
+    @DisplayName("a change whose only field is removed before it is written to is not acknowledged")
+    void onlyFieldRemovedDuringConversion(@TempDir Path dir) throws Exception {
+        AtomicReference<LocalSettings> bean = new AtomicReference<>();
+        registry = new MarzRegistry(mock(ApplicationEventPublisher.class), new TypeCoercer() {
+            @Override
+            public Object coerce(String raw, Class<?> type) {
+                registry.unregister(bean.get());
+                return super.coerce(raw, type);
+            }
+        });
+        bean.set(bind("token", false, "platform://marz", dir.resolve("a.yml")));
+
+        assertThat(new ConfigUpdateHandler(registry, agent, API_KEY, "i").onMessage(update("token", "synthetic-secret")))
+                .contains("KEY_NOT_FOUND").doesNotContain("CONFIG_ACK");
+        assertThat(bean.get().token).isEqualTo("old");
     }
 
     @Test

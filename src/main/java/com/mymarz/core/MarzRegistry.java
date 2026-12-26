@@ -16,6 +16,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Optional;
 import java.util.Set;
 import java.util.Spliterator;
 import java.util.concurrent.ConcurrentHashMap;
@@ -132,11 +133,24 @@ public class MarzRegistry {
      *         binding (empty when everything applied cleanly)
      */
     public Set<String> onSourceChange(String sourceId, Map<String, String> changedKeys) {
-        return new HashSet<>(dispatch(sourceId, changedKeys, ownedBy(sourceId)).keySet());
+        Predicate<FieldBinding> owned = ownedBy(sourceId);
+        Set<String> failed = new HashSet<>();
+        // The bindings are looked up when the turn of the key comes. A field registered during this call
+        // read its value from the source before the change, and the source reports a change only once.
+        changedKeys.forEach((key, newRawValue) -> {
+            // Reverse index lookup — O(1). A key without bindings is normal: not every
+            // key in a document is used by a @Marz field.
+            Registrations all = keyToBindings.get(key);
+            if (all == null) return;
+            List<Registration> recipients = all.entries.stream().filter(r -> owned.test(r.binding)).toList();
+            if (dispatch(sourceId, key, newRawValue, recipients).failure() != null) failed.add(key);
+        });
+        return failed;
     }
 
     /**
-     * Apply changes sent by the MARZ Platform.
+     * Apply changes sent by the MARZ Platform to the fields that are registered when this method
+     * is called. A field that is registered while it runs is not changed.
      *
      * @param changes              map of key to new raw value
      * @param overrideLocalSources whether the operator has authorized the platform to change
@@ -144,7 +158,102 @@ public class MarzRegistry {
      * @return the keys that failed, with the reason; empty when everything applied
      */
     public Map<String, ApplyFailure> onPlatformChange(Map<String, String> changes, boolean overrideLocalSources) {
-        return dispatch(SourceIds.PLATFORM, changes, platformMayChange(overrideLocalSources));
+        List<PlatformChange> accepted = new ArrayList<>();
+        changes.forEach((key, value) -> accepted.add(acceptPlatformChange(key, value, overrideLocalSources)));
+        Map<String, ApplyFailure> failures = new LinkedHashMap<>();
+        accepted.forEach(change -> change.apply().ifPresent(failure -> failures.put(change.key, failure)));
+        return failures;
+    }
+
+    /**
+     * Tie a change from the MARZ Platform to the fields that are registered now, without applying it
+     * yet. Accept all changes of a message before applying the first one: a listener or converter
+     * that runs meanwhile can replace the fields of a later key.
+     *
+     * @param key                  the config key
+     * @param value                the new raw value
+     * @param overrideLocalSources as for {@link #onPlatformChange}
+     * @return the change, to be applied with {@link PlatformChange#apply}
+     * @since 0.1.3
+     */
+    public PlatformChange acceptPlatformChange(String key, String value, boolean overrideLocalSources) {
+        Registrations all = keyToBindings.get(key);
+        return new PlatformChange(key, value, all != null ? List.copyOf(all.entries) : List.of(),
+                platformMayChange(overrideLocalSources));
+    }
+
+    /**
+     * A platform change and the fields it was accepted for. It never reaches a field that was registered
+     * later, and it remembers that the setting was sensitive, also after all these fields are gone.
+     *
+     * <p>Once applied, it holds no reference to a bean, so it can wait for a file to be written.</p>
+     *
+     * @since 0.1.3
+     */
+    public final class PlatformChange {
+        private final String key;
+        private final String value;
+        private final List<RegistrationState> bound;
+        private final List<RegistrationState> targets;
+        /** The registrations behind {@link #targets}, until the change is applied. */
+        private List<Registration> recipients;
+        private boolean applied;
+
+        private PlatformChange(String key, String value, List<Registration> registrations,
+                               Predicate<FieldBinding> mayChange) {
+            this.key = key;
+            this.value = value;
+            this.recipients = registrations.stream().filter(r -> mayChange.test(r.binding)).toList();
+            this.bound = registrations.stream().map(r -> r.state).toList();
+            this.targets = recipients.stream().map(r -> r.state).toList();
+        }
+
+        /** @return the config key */
+        public String key() { return key; }
+
+        /** @return the raw value, also when the setting is sensitive. Never log the result. */
+        public String value() { return value; }
+
+        /** @return whether any field used the key when the change was accepted */
+        public boolean isBound() { return !bound.isEmpty(); }
+
+        /** @return whether the platform may change any of these fields */
+        public boolean hasTargets() { return !targets.isEmpty(); }
+
+        /**
+         * Write the value to the fields that are still registered. Has an effect only once.
+         *
+         * @return the reason why a field could not take the value, or empty
+         */
+        public Optional<ApplyFailure> apply() {
+            List<Registration> registrations = recipients;
+            recipients = List.of();
+            Outcome outcome = dispatch(SourceIds.PLATFORM, key, value, registrations);
+            if (outcome.reached()) applied = true;
+            return Optional.ofNullable(outcome.failure());
+        }
+
+        /** @return whether a field took the value; false when all of them had been removed before */
+        public boolean isApplied() { return applied; }
+
+        /**
+         * @return the sources in which the key has been sensitive for the fields of this change, up to now
+         *         or until they were removed
+         */
+        public Set<String> getSensitiveSources() {
+            return bound.stream().filter(s -> s.masked).map(s -> s.sourceId).collect(Collectors.toUnmodifiableSet());
+        }
+
+        /**
+         * @return the sources to which the value may be saved now: those of the changed fields that are
+         *         still registered, or none if the setting has been sensitive for any changed field
+         */
+        public Set<String> getSourcesToSave() {
+            // In this order: a sensitive field that joins after the first check, and is then replaced
+            // together with all others, is caught by the second one.
+            if (targets.stream().anyMatch(s -> s.masked)) return Set.of();
+            return targets.stream().filter(s -> !s.retired).map(s -> s.sourceId).collect(Collectors.toUnmodifiableSet());
+        }
     }
 
     /**
@@ -164,40 +273,36 @@ public class MarzRegistry {
         return b -> b.sourceId().equals(id) || (platform && b.declaredOnPlatform());
     }
 
-    private Map<String, ApplyFailure> dispatch(String sourceId, Map<String, String> changedKeys,
-                                               Predicate<FieldBinding> recipients) {
-        Map<String, ApplyFailure> failures = new LinkedHashMap<>();
+    /**
+     * @param failure the first reason why a binding did not take the value, or null
+     * @param reached whether a binding took the value or already had it
+     */
+    private record Outcome(ApplyFailure failure, boolean reached) {}
 
-        changedKeys.forEach((key, newRawValue) -> {
-            // Reverse index lookup — O(1). A key without bindings is normal: not every
-            // key in a document is used by a @Marz field.
-            Registrations all = keyToBindings.get(key);
-            if (all == null) return;
-            Set<SettingId> applied = new HashSet<>();
-            Set<SettingId> failed = new HashSet<>();
-            for (Registration registration : all.entries) {
-                FieldBinding binding = registration.binding;
-                if (!recipients.test(binding)) continue;
-
-                SettingId setting = new SettingId(binding.sourceId(), key);
-                try {
-                    applyToBinding(sourceId, key, newRawValue, registration);
-                    applied.add(setting);
-                } catch (ApplyException ex) {
-                    // Nobody needs the value any more, so the source must not retry it.
-                    if (registration.retired) continue;
-                    failed.add(setting);
-                    failures.putIfAbsent(key, ex.reason);
-                    logApplyFailure(setting, binding, ex);
-                    publish(binding, MarzEvent.failure(
-                            binding.bean(), key, newRawValue, sourceId, registration.masked, ex.getCause()));
-                }
+    /** Apply the value of one key to the given registrations, skipping those that have been removed. */
+    private Outcome dispatch(String sourceId, String key, String newRawValue, List<Registration> recipients) {
+        ApplyFailure failure = null;
+        Set<SettingId> applied = new HashSet<>();
+        Set<SettingId> failed = new HashSet<>();
+        for (Registration registration : recipients) {
+            FieldBinding binding = registration.binding;
+            SettingId setting = new SettingId(binding.sourceId(), key);
+            try {
+                if (applyToBinding(sourceId, key, newRawValue, registration)) applied.add(setting);
+            } catch (ApplyException ex) {
+                // Nobody needs the value any more, so the source must not retry it.
+                if (registration.state.retired) continue;
+                failed.add(setting);
+                if (failure == null) failure = ex.reason;
+                logApplyFailure(setting, binding, ex);
+                publish(binding, MarzEvent.failure(
+                        binding.bean(), key, newRawValue, sourceId, registration.state.masked, ex.getCause()));
             }
-            applied.removeAll(failed);
-            failingSettings.removeAll(applied); // recovered: log the next failure as new
-        });
-
-        return failures;
+        }
+        boolean reached = !applied.isEmpty();
+        applied.removeAll(failed);
+        failingSettings.removeAll(applied); // recovered: log the next failure as new
+        return new Outcome(failure, reached);
     }
 
     /**
@@ -210,8 +315,10 @@ public class MarzRegistry {
      *
      * <p>Conversion also runs outside the lock, so the registration can be retired at any time
      * before the write. That is checked under the lock, and a retired registration is skipped.</p>
+     *
+     * @return false if the registration was skipped
      */
-    private void applyToBinding(String sourceId, String key, String newRawValue,
+    private boolean applyToBinding(String sourceId, String key, String newRawValue,
                                 Registration registration) throws ApplyException {
         FieldBinding binding = registration.binding;
         String raw = newRawValue;
@@ -219,7 +326,7 @@ public class MarzRegistry {
             // Removed key: revert to declared default if present, else retain current value.
             raw = binding.defaultValue();
             if (raw == null || raw.isEmpty()) {
-                return; // retain last value — never write null to a (possibly primitive) field
+                return true; // retain last value — never write null to a (possibly primitive) field
             }
         }
 
@@ -237,10 +344,10 @@ public class MarzRegistry {
 
         final Object oldValue;
         synchronized (registration.lock) {
-            if (registration.retired) return;
+            if (registration.state.retired) return false;
             oldValue = binding.ref().get();
             if (Objects.equals(oldValue, coerced)) {
-                return; // no-op — protects against duplicate WatchService events
+                return true; // no-op — protects against duplicate WatchService events
             }
             if (binding.field() != null) {
                 try {
@@ -255,12 +362,13 @@ public class MarzRegistry {
         }
 
         // Read as late as possible: a sensitive field can be registered while the value is converted.
-        boolean sensitive = registration.masked;
+        boolean sensitive = registration.state.masked;
         log.info("MARZ: {}.{} changed [{}] {} -> {}",
                 binding.beanClassName(), binding.fieldName(), key,
                 sensitive ? Redaction.MASK : oldValue, sensitive ? Redaction.MASK : coerced);
 
         publish(binding, new MarzEvent(binding.bean(), key, oldValue, coerced, sourceId, sensitive));
+        return true;
     }
 
     /**
@@ -303,25 +411,43 @@ public class MarzRegistry {
         private final FieldBinding binding;
         /** Shared by all registrations that write through the same reference. */
         private final Object lock;
-        /** Changes once, under the lock, and never back. */
-        private volatile boolean retired;
-        /**
-         * Whether this field shares, or has shared, its setting with a sensitive field. Never changes
-         * back, so it outlives the sensitive field, but not this registration.
-         */
-        private volatile boolean masked;
+        private final RegistrationState state;
 
         Registration(FieldBinding binding) {
             this.binding = binding;
-            this.masked = binding.sensitive();
+            this.state = new RegistrationState(binding.sourceId(), binding.sensitive());
             this.lock = binding.ref() != null ? binding.ref() : this;
         }
 
         /** Waits for a write in progress. No write starts after this method returns. */
         void retire() {
             synchronized (lock) {
-                retired = true;
+                state.retired = true;
             }
+        }
+    }
+
+    /**
+     * What pending work needs to know about a registration, also after its removal. Has no reference
+     * to the bean, so work that waits does not keep a removed bean in memory.
+     */
+    static final class RegistrationState {
+        private final String sourceId;
+        /** Changes once, under the lock of the registration, and never back. */
+        private volatile boolean retired;
+        /**
+         * Whether this field shares, or has shared, its setting with a sensitive field. Never changes
+         * back, so it outlives the sensitive field, but does not pass to a later registration on its own.
+         */
+        private volatile boolean masked;
+
+        private RegistrationState(String sourceId, boolean masked) {
+            this.sourceId = sourceId;
+            this.masked = masked;
+        }
+
+        boolean isRetired() {
+            return retired;
         }
     }
 
@@ -339,9 +465,9 @@ public class MarzRegistry {
         void add(Registration added) {
             List<Registration> siblings = entries.stream()
                     .filter(r -> r.binding.sourceId().equals(added.binding.sourceId())).toList();
-            if (added.masked || siblings.stream().anyMatch(r -> r.masked)) {
-                added.masked = true;
-                siblings.forEach(r -> r.masked = true);
+            if (added.state.masked || siblings.stream().anyMatch(r -> r.state.masked)) {
+                added.state.masked = true;
+                siblings.forEach(r -> r.state.masked = true);
             }
             entries.add(added);
         }
@@ -401,8 +527,16 @@ public class MarzRegistry {
     public Set<String> getSensitiveSources(String key) {
         Registrations registrations = keyToBindings.get(key);
         if (registrations == null) return Set.of();
-        return registrations.entries.stream().filter(r -> r.masked)
+        return registrations.entries.stream().filter(r -> r.state.masked)
                 .map(r -> r.binding.sourceId()).collect(Collectors.toUnmodifiableSet());
+    }
+
+    /** @return the state of the current registration of this very object, or null if there is none */
+    RegistrationState stateOf(FieldBinding binding) {
+        Registrations registrations = keyToBindings.get(binding.key());
+        if (registrations == null) return null;
+        return registrations.entries.stream().filter(r -> r.binding == binding)
+                .map(r -> r.state).findFirst().orElse(null);
     }
 
     /**
@@ -446,7 +580,7 @@ public class MarzRegistry {
             Object value = first.ref().get(); // before the masking, which can be switched on meanwhile
             snapshot.put(id, new FieldStateSnapshot(
                     value,
-                    registrations.stream().anyMatch(r -> r.masked),
+                    registrations.stream().anyMatch(r -> r.state.masked),
                     registrations.size(),
                     first.targetType().getSimpleName()));
         });
@@ -509,7 +643,7 @@ public class MarzRegistry {
                         removed[0]++;
                     }
                 }
-                registrations.entries.removeIf(r -> r.retired);
+                registrations.entries.removeIf(r -> r.state.retired);
                 return registrations.isEmpty() ? null : registrations;
             });
         }

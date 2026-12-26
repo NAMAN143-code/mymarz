@@ -22,7 +22,8 @@ import java.util.stream.Collectors;
  * in the config source, and has applied the {@code defaultValue} instead, that key is
  * recorded as "missing." After all beans are post-processed, this component
  * groups missing keys by file and adds them to the config files. A setting is left out
- * when any field bound to it is sensitive, or when its fields have different defaults.</p>
+ * when any field bound to it is sensitive, or when its fields have different defaults. A default
+ * is also left out once the field that declared it is gone, even if another field took its place.</p>
  *
  * @since 1.0.0
  */
@@ -59,7 +60,18 @@ public class SelfRegistrar {
      * @param sourceUri    the source that was read, after resolving the default source
      */
     public void recordMissing(String key, String defaultValue, String sourceUri) {
-        missingKeys.add(new MissingKey(key, defaultValue, sourceUri));
+        missingKeys.add(new MissingKey(key, defaultValue, sourceUri, null));
+    }
+
+    /**
+     * Record the declared default of a registered field, for as long as that field stays registered.
+     *
+     * @param binding a field whose key was not found in its source, and which holds its default instead
+     */
+    void recordMissing(FieldBinding binding, MarzRegistry registry) {
+        MarzRegistry.RegistrationState owner = registry.stateOf(binding);
+        if (owner == null) return; // removed already
+        missingKeys.add(new MissingKey(binding.key(), binding.defaultValue(), binding.sourceId(), owner));
     }
 
     /**
@@ -67,6 +79,7 @@ public class SelfRegistrar {
      * Called by SmartLifecycle after BPP scanning completes.
      */
     public void writeAll() {
+        missingKeys.removeIf(MissingKey::isAbandoned);
         if (missingKeys.isEmpty()) {
             log.debug("Self-registration: all @Marz keys present in config files.");
             return;
@@ -130,7 +143,8 @@ public class SelfRegistrar {
         Map<String, String> defaults = new LinkedHashMap<>();
         Set<String> conflicts = new TreeSet<>();
         for (MissingKey mk : keys) {
-            if (!isBound(mk) || isSensitive(mk.key(), filePath)) continue;
+            // The owner is checked last: all fields can be replaced after the check for sensitive ones.
+            if (!isBound(mk) || isSensitive(mk.key(), filePath) || mk.isAbandoned()) continue;
             String other = defaults.putIfAbsent(mk.key(), mk.defaultValue());
             if (other != null && !other.equals(mk.defaultValue())) conflicts.add(mk.key());
         }
@@ -191,6 +205,14 @@ public class SelfRegistrar {
 
     /**
      * Record of a key that was missing from the config source.
+     *
+     * @param owner the registration of the field that declared the default, or null if not known
      */
-    record MissingKey(String key, String defaultValue, String sourceUri) {}
+    record MissingKey(String key, String defaultValue, String sourceUri, MarzRegistry.RegistrationState owner) {
+
+        /** @return whether the field that declared the default is gone; false when that field is not known */
+        boolean isAbandoned() {
+            return owner != null && owner.isRetired();
+        }
+    }
 }
