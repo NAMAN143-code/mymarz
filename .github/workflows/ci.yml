@@ -49,6 +49,11 @@ jobs:
           mvn -B -f consumer-checks/pom.xml clean verify -Dmarz.version="$MARZ_VERSION" -Dapp.jackson.version="$JACKSON_VERSION"
           mvn -B -f consumer-checks/pom.xml clean verify -Pactuator -Dmarz.version="$MARZ_VERSION" -Dapp.jackson.version="$JACKSON_VERSION"
 
+      - name: Compile-time check of the packaged processor (Maven and Gradle)
+        run: |
+          consumer-checks/processor/check.sh maven "$MARZ_VERSION"
+          consumer-checks/processor/check.sh gradle "$MARZ_VERSION"
+
       - name: Upload Coverage Report
         if: matrix.java == '17'
         uses: actions/upload-artifact@v4

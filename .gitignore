@@ -8,6 +8,9 @@ build/
 *.zip
 *.tar.gz
 
+# === Gradle ===
+.gradle/
+
 # === IDE ===
 .idea/
 *.iml

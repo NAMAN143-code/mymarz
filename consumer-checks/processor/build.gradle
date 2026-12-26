@@ -1,0 +1,18 @@
+// Uses the packaged processor as the README describes. Run by check.sh.
+plugins {
+    id 'java'
+}
+
+repositories {
+    mavenLocal()
+    mavenCentral()
+}
+
+dependencies {
+    implementation "com.mymarz:marz-spring-boot-starter:${marzVersion}"
+    if (project.hasProperty('processor')) {
+        annotationProcessor "com.mymarz:marz-spring-boot-starter:${marzVersion}:processor"
+    }
+}
+
+sourceSets.main.java.srcDirs = ["src/${sources}"]
