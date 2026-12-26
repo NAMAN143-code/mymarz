@@ -299,7 +299,7 @@ public void onConfigChange(MarzEvent event) {
 
 A change event fires **after** the field holds the new value. If the value cannot be converted, is outside the permitted range, or cannot be written, you get a failure event instead and the field keeps its old value. An exception in your listener is logged and does not undo the change.
 
-For `sensitive = true`, `getOldValue()` and `getNewValue()` return `***`. A listener that needs the real value calls `getUnmaskedNewValue()`; do not log the result. Masking guards against accidents. Keep secrets in a secrets manager.
+For `sensitive = true`, `getOldValue()` and `getNewValue()` return `***`. If several fields share a source and key, one sensitive field is enough to mask the setting for all of them, until the last of these fields is gone. A listener that needs the real value calls `getUnmaskedNewValue()`; do not log the result. Masking guards against accidents. Keep secrets in a secrets manager.
 
 Startup logs name each field and its key, never the value. HTTP source URLs are logged without user info, query and fragment, but the path is shown, so do not put a token there.
 

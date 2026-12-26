@@ -2,11 +2,14 @@ package com.mymarz.core;
 
 import ch.qos.logback.classic.Level;
 import ch.qos.logback.classic.Logger;
+import com.mymarz.type.TypeCoercer;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.slf4j.LoggerFactory;
 import org.springframework.boot.test.system.CapturedOutput;
 import org.springframework.boot.test.system.OutputCaptureExtension;
@@ -14,6 +17,7 @@ import org.springframework.boot.test.system.OutputCaptureExtension;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.concurrent.atomic.AtomicReference;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
@@ -43,6 +47,36 @@ class SelfRegistrarTest {
         assertThat(content).contains("enabled");
         assertThat(content).contains("rate");
         assertThat(content).contains("limit");
+    }
+
+    @ParameterizedTest(name = "removed: {0}")
+    @ValueSource(strings = {"sensitive", "both"})
+    @DisplayName("a default is not written after the bean that marks the setting sensitive is removed")
+    void sensitiveBeanRemovedBeforeWrite(String removed, @TempDir Path tempDir) throws IOException {
+        Path configFile = tempDir.resolve("config.yml");
+        String uri = "file://" + configFile.toAbsolutePath();
+        MarzRegistry registry = new MarzRegistry(e -> { }, new TypeCoercer());
+        registrar.useBindings(registry);
+        Object sensitive = new Object();
+        Object ordinary = new Object();
+        registry.register("db.password", binding(ordinary, "db.password", uri, false));
+        registrar.recordMissing("db.password", "synthetic-secret", uri);
+        registry.register("db.password", binding(sensitive, "db.password", uri, true));
+        registry.register("rate.limit", binding(ordinary, "rate.limit", uri, false));
+        registrar.recordMissing("rate.limit", "100", uri);
+
+        registry.unregister(sensitive);
+        if (removed.equals("both")) {
+            registry.unregister(ordinary);
+            registry.register("rate.limit", binding(ordinary, "rate.limit", uri, false));
+        }
+        registrar.writeAll();
+
+        assertThat(Files.readString(configFile)).contains("limit").doesNotContain("password", "synthetic-secret");
+    }
+
+    private static FieldBinding binding(Object bean, String key, String uri, boolean sensitive) {
+        return new FieldBinding(bean, "Bean", "field", null, new AtomicReference<>(), String.class, key, uri, sensitive);
     }
 
     @Test

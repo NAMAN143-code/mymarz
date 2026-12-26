@@ -21,6 +21,7 @@ import java.util.Spliterator;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.function.Predicate;
+import java.util.stream.Collectors;
 
 /**
  * Central registry for all {@code @Marz} field bindings.
@@ -36,6 +37,10 @@ import java.util.function.Predicate;
  * change is detected). Writes to one binding are serialized on its reference, and
  * removing the binding takes the same lock. So once {@link #unregister} or {@link #clear}
  * returns, an update that was already running can no longer write to a removed binding.</p>
+ *
+ * <p>Sensitivity: a setting (source and key) is masked as soon as one of its fields is sensitive.
+ * It stays masked until its last field is removed, also when the sensitive field goes first,
+ * because the remaining fields still hold the value.</p>
  *
  * @since 1.0.0
  */
@@ -83,7 +88,7 @@ public class MarzRegistry {
         // dropping a list that has just become empty.
         keyToBindings.compute(key, (k, existing) -> {
             Registrations registrations = existing != null ? existing : new Registrations();
-            registrations.entries.add(new Registration(binding));
+            registrations.add(new Registration(binding));
             return registrations;
         });
 
@@ -174,11 +179,9 @@ public class MarzRegistry {
                 FieldBinding binding = registration.binding;
                 if (!recipients.test(binding)) continue;
 
-                // A value is as sensitive as the most careful field that reads it.
-                boolean sensitive = isSensitive(all, binding.sourceId());
                 SettingId setting = new SettingId(binding.sourceId(), key);
                 try {
-                    applyToBinding(sourceId, key, newRawValue, registration, sensitive);
+                    applyToBinding(sourceId, key, newRawValue, registration);
                     applied.add(setting);
                 } catch (ApplyException ex) {
                     // Nobody needs the value any more, so the source must not retry it.
@@ -187,7 +190,7 @@ public class MarzRegistry {
                     failures.putIfAbsent(key, ex.reason);
                     logApplyFailure(setting, binding, ex);
                     publish(binding, MarzEvent.failure(
-                            binding.bean(), key, newRawValue, sourceId, sensitive, ex.getCause()));
+                            binding.bean(), key, newRawValue, sourceId, registration.masked, ex.getCause()));
                 }
             }
             applied.removeAll(failed);
@@ -209,7 +212,7 @@ public class MarzRegistry {
      * before the write. That is checked under the lock, and a retired registration is skipped.</p>
      */
     private void applyToBinding(String sourceId, String key, String newRawValue,
-                                Registration registration, boolean sensitive) throws ApplyException {
+                                Registration registration) throws ApplyException {
         FieldBinding binding = registration.binding;
         String raw = newRawValue;
         if (raw == null) {
@@ -251,6 +254,8 @@ public class MarzRegistry {
             binding.ref().set(coerced);
         }
 
+        // Read as late as possible: a sensitive field can be registered while the value is converted.
+        boolean sensitive = registration.masked;
         log.info("MARZ: {}.{} changed [{}] {} -> {}",
                 binding.beanClassName(), binding.fieldName(), key,
                 sensitive ? Redaction.MASK : oldValue, sensitive ? Redaction.MASK : coerced);
@@ -289,10 +294,6 @@ public class MarzRegistry {
         }
     }
 
-    private static boolean isSensitive(List<FieldBinding> bindings, String sourceId) {
-        return bindings.stream().anyMatch(b -> b.sensitive() && b.sourceId().equals(sourceId));
-    }
-
     /**
      * One call to {@link #register}. The same bean, or even the same {@link FieldBinding}, can be
      * registered again after its removal, so an update that is still running must be able to tell
@@ -304,9 +305,15 @@ public class MarzRegistry {
         private final Object lock;
         /** Changes once, under the lock, and never back. */
         private volatile boolean retired;
+        /**
+         * Whether this field shares, or has shared, its setting with a sensitive field. Never changes
+         * back, so it outlives the sensitive field, but not this registration.
+         */
+        private volatile boolean masked;
 
         Registration(FieldBinding binding) {
             this.binding = binding;
+            this.masked = binding.sensitive();
             this.lock = binding.ref() != null ? binding.ref() : this;
         }
 
@@ -324,6 +331,20 @@ public class MarzRegistry {
      */
     private static final class Registrations extends AbstractList<FieldBinding> {
         private final List<Registration> entries = new CopyOnWriteArrayList<>();
+
+        /**
+         * Add a registration, so that all fields of its setting are masked if one of them is.
+         * Calls for one key must not overlap.
+         */
+        void add(Registration added) {
+            List<Registration> siblings = entries.stream()
+                    .filter(r -> r.binding.sourceId().equals(added.binding.sourceId())).toList();
+            if (added.masked || siblings.stream().anyMatch(r -> r.masked)) {
+                added.masked = true;
+                siblings.forEach(r -> r.masked = true);
+            }
+            entries.add(added);
+        }
 
         @Override
         public FieldBinding get(int index) {
@@ -372,6 +393,19 @@ public class MarzRegistry {
     }
 
     /**
+     * @param key the config key
+     * @return the {@linkplain FieldBinding#sourceId() sources} in which this key is sensitive for its
+     *         current fields, also if the field that declared it has been removed (unmodifiable)
+     * @since 0.1.3
+     */
+    public Set<String> getSensitiveSources(String key) {
+        Registrations registrations = keyToBindings.get(key);
+        if (registrations == null) return Set.of();
+        return registrations.entries.stream().filter(r -> r.masked)
+                .map(r -> r.binding.sourceId()).collect(Collectors.toUnmodifiableSet());
+    }
+
+    /**
      * @param sourceUri a source, in any spelling accepted by {@link SourceIds#canonical}
      * @return the keys bound to that source, one entry per bound field
      */
@@ -402,17 +436,18 @@ public class MarzRegistry {
      * Returns the current value of every setting, identified by source and key.
      */
     public Map<SettingId, FieldStateSnapshot> getSettingSnapshots() {
-        Map<SettingId, List<FieldBinding>> bySetting = new LinkedHashMap<>();
-        keyToBindings.forEach((key, bindings) -> bindings.forEach(b ->
-                bySetting.computeIfAbsent(new SettingId(b.sourceId(), key), id -> new ArrayList<>()).add(b)));
+        Map<SettingId, List<Registration>> bySetting = new LinkedHashMap<>();
+        keyToBindings.forEach((key, registrations) -> registrations.entries.forEach(r ->
+                bySetting.computeIfAbsent(new SettingId(r.binding.sourceId(), key), id -> new ArrayList<>()).add(r)));
 
         Map<SettingId, FieldStateSnapshot> snapshot = new LinkedHashMap<>();
-        bySetting.forEach((id, bindings) -> {
-            FieldBinding first = bindings.get(0);
+        bySetting.forEach((id, registrations) -> {
+            FieldBinding first = registrations.get(0).binding;
+            Object value = first.ref().get(); // before the masking, which can be switched on meanwhile
             snapshot.put(id, new FieldStateSnapshot(
-                    first.ref().get(),
-                    isSensitive(bindings, id.sourceId()),
-                    bindings.size(),
+                    value,
+                    registrations.stream().anyMatch(r -> r.masked),
+                    registrations.size(),
                     first.targetType().getSimpleName()));
         });
         return snapshot;

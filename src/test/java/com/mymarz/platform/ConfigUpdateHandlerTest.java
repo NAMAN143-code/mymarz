@@ -10,6 +10,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.context.ApplicationEventPublisher;
 
 import javax.crypto.Mac;
@@ -20,9 +21,11 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatCode;
 import static org.awaitility.Awaitility.await;
 import static org.mockito.Mockito.*;
 
@@ -272,6 +275,52 @@ class ConfigUpdateHandlerTest {
             assertThat(Files.readString(file)).contains("token: new-secret");
             assertThat(careful).hasContent("keep: 1");
         }
+    }
+
+    /** Send a secret and an ordinary value. Both go into one write, so the file is final once it has the other one. */
+    private void assertTokenIsNotSaved(Path file) throws Exception {
+        ConfigUpdateHandler persisting = new ConfigUpdateHandler(registry, agent, API_KEY, "i", false, true);
+
+        assertThat(persisting.onMessage(sync("{\"token\":\"synthetic-secret\",\"flag\":\"true\"}"))).doesNotContain("NACK");
+
+        await().untilAsserted(() -> assertThat(Files.readString(file)).contains("flag: true"));
+        assertThat(file).hasContent("keep: 1\nflag: true");
+    }
+
+    @ParameterizedTest(name = "sensitive field first: {0}")
+    @ValueSource(booleans = {true, false})
+    @DisplayName("a value is not saved after the bean that marks it sensitive is removed")
+    void sensitiveBeanRemoved(boolean sensitiveFirst, @TempDir Path dir) throws Exception {
+        Path file = Files.writeString(dir.resolve("a.yml"), "keep: 1\n");
+        if (sensitiveFirst) bind("token", true, "platform://marz", file);
+        bind("token", false, "platform://marz", file);
+        if (!sensitiveFirst) bind("token", true, "platform://marz", file);
+        bind("flag", false, "platform://marz", file);
+        registry.getBindings("token").stream().filter(FieldBinding::sensitive).toList()
+                .forEach(b -> registry.unregister(b.bean()));
+
+        assertTokenIsNotSaved(file);
+    }
+
+    @ParameterizedTest(name = "through a link: {0}")
+    @ValueSource(booleans = {true, false})
+    @DisplayName("a value is not saved when the beans of the setting are replaced while it is applied")
+    void sensitiveBeanReplacedDuringUpdate(boolean link, @TempDir Path dir) throws Exception {
+        Path file = Files.writeString(dir.resolve("a.yml"), "keep: 1\n");
+        Path careful = link ? Files.createSymbolicLink(dir.resolve("link.yml"), file) : file;
+        AtomicBoolean replaced = new AtomicBoolean();
+        registry = new MarzRegistry(event -> {
+            if (!replaced.compareAndSet(false, true)) return;
+            List.copyOf(registry.getBindings("token")).forEach(b -> registry.unregister(b.bean()));
+            assertThatCode(() -> bind("token", false, "platform://marz", file)).doesNotThrowAnyException();
+        }, new TypeCoercer());
+        bind("token", false, "platform://marz", file);
+        bind("token", true, "file://" + careful, careful);
+        bind("flag", false, "platform://marz", file);
+
+        assertTokenIsNotSaved(file);
+        assertThat(replaced).isTrue();
+        assertThat(registry.getBindings("token")).hasSize(1);
     }
 
     @Test

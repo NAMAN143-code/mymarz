@@ -32,7 +32,8 @@ import java.util.concurrent.atomic.AtomicReference;
  * @param targetType    e.g., boolean.class, String.class, int.class
  * @param key           e.g., "feature.newCheckout.enabled"
  * @param sourceUri     the source as declared, e.g., "file:///etc/myapp/config.yml"
- * @param sensitive     from {@code @Marz(sensitive=true)} — mask in logs
+ * @param sensitive     from {@code @Marz(sensitive=true)} — mask in logs. Declared by this field only; see
+ *                      {@link MarzRegistry#getSensitiveSources} for the setting it shares with others
  * @param defaultValue  raw {@code @Marz(defaultValue=...)} string ({@code ""} if none);
  *                      used to revert the field when its key is removed from the source
  *                      (see {@link MarzRegistry#onSourceChange})

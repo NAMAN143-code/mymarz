@@ -9,6 +9,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.text.Normalizer;
 import java.util.Locale;
+import java.util.Set;
 
 /**
  * Decides what may be written back to a config file.
@@ -27,12 +28,16 @@ public final class WriteTargets {
      * @param registry the fields to check, whether or not they take part in the write
      * @param key      the config key
      * @param file     the config file that would be written
-     * @return whether any registered field reads this key from this file and is sensitive
+     * @return whether this key is sensitive for any registered field that reads it from this file
      */
     public static boolean isSensitive(MarzRegistry registry, String key, Path file) {
-        return registry.getBindings(key).stream()
-                .anyMatch(b -> b.sensitive() && b.sourceId().startsWith("file:")
-                        && isSame(FileConfigSource.resolveFilePath(b.sourceId()), file));
+        return isAnyFile(registry.getSensitiveSources(key), file);
+    }
+
+    /** @return whether any of these sources, given by their canonical identity, is this file */
+    public static boolean isAnyFile(Set<String> sourceIds, Path file) {
+        return sourceIds.stream().anyMatch(id -> id.startsWith("file:")
+                && isSame(FileConfigSource.resolveFilePath(id), file));
     }
 
     /** @return whether a write to either path changes the same file; true when that cannot be determined */

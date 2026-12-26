@@ -1,11 +1,17 @@
 package com.example.consumer;
 
 import com.mymarz.annotation.Marz;
+import com.mymarz.core.MarzEvent;
 import org.awaitility.Awaitility;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.extension.ExtendWith;
+import org.springframework.beans.factory.support.DefaultSingletonBeanRegistry;
 import org.springframework.boot.autoconfigure.EnableAutoConfiguration;
 import org.springframework.boot.builder.SpringApplicationBuilder;
+import org.springframework.boot.test.system.CapturedOutput;
+import org.springframework.boot.test.system.OutputCaptureExtension;
+import org.springframework.context.ApplicationListener;
 import org.springframework.context.annotation.Import;
 
 import javax.crypto.Mac;
@@ -15,6 +21,8 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Duration;
 import java.util.HexFormat;
+import java.util.List;
+import java.util.concurrent.CopyOnWriteArrayList;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
@@ -111,5 +119,48 @@ class PlatformTest {
                     .untilAsserted(() -> assertThat(Files.readString(file)).contains("limit: 5"));
             assertThat(Files.readString(file)).contains("keep: 1").doesNotContain("token");
         }
+    }
+
+    static class CarefulLogin {
+        @Marz(key = "login.password", sensitive = true)
+        volatile String password;
+    }
+
+    static class OrdinaryLogin {
+        @Marz(key = "login.password")
+        volatile String password;
+    }
+
+    @EnableAutoConfiguration
+    @Import({CarefulLogin.class, OrdinaryLogin.class})
+    static class LoginApp {}
+
+    @Test
+    @ExtendWith(OutputCaptureExtension.class)
+    @DisplayName("a setting stays masked for the platform, events and logs after its sensitive bean is destroyed")
+    void sensitiveBeanIsDestroyed(CapturedOutput output) throws Exception {
+        List<String> events = new CopyOnWriteArrayList<>();
+        try (FakePlatform platform = new FakePlatform();
+             var context = new SpringApplicationBuilder(LoginApp.class)
+                     .listeners((ApplicationListener<MarzEvent>) event -> events.add(event.toString()))
+                     .run("--marz.platform.api-key=" + KEY,
+                             "--marz.platform.endpoint=" + platform.endpoint(),
+                             "--marz.platform.heartbeat-interval-ms=5000",
+                             "--marz.platform.reconnect-max-delay-ms=100")) {
+            platform.await("\"REGISTER\"");
+            platform.send(update("login.password", "synthetic-1"));
+            platform.await("CONFIG_ACK");
+
+            ((DefaultSingletonBeanRegistry) context.getBeanFactory()).destroySingleton(CarefulLogin.class.getName());
+            platform.send(update("login.password", "synthetic-2"));
+            platform.await("CONFIG_ACK");
+            assertThat(context.getBean(OrdinaryLogin.class).password).isEqualTo("synthetic-2");
+
+            assertThat(platform.await("\"HEARTBEAT\"")).contains("\"login.password\":\"***\"").doesNotContain("synthetic");
+            platform.drop();
+            assertThat(platform.await("\"REGISTER\"")).contains("login.password", "***").doesNotContain("synthetic");
+        }
+        assertThat(events).hasSize(3).allSatisfy(event -> assertThat(event).contains("***").doesNotContain("synthetic"));
+        assertThat(output).doesNotContain("synthetic");
     }
 }

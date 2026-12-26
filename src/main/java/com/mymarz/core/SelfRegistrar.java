@@ -130,7 +130,7 @@ public class SelfRegistrar {
         Map<String, String> defaults = new LinkedHashMap<>();
         Set<String> conflicts = new TreeSet<>();
         for (MissingKey mk : keys) {
-            if (isSensitive(mk.key(), filePath)) continue;
+            if (!isBound(mk) || isSensitive(mk.key(), filePath)) continue;
             String other = defaults.putIfAbsent(mk.key(), mk.defaultValue());
             if (other != null && !other.equals(mk.defaultValue())) conflicts.add(mk.key());
         }
@@ -145,6 +145,14 @@ public class SelfRegistrar {
         if (added > 0) {
             log.info("Self-registration: wrote {} missing key(s) to '{}'", added, filePath);
         }
+    }
+
+    /** A setting whose fields are all gone is not written: whether one of them was sensitive is no longer known. */
+    private boolean isBound(MissingKey missing) {
+        MarzRegistry bindings = registry;
+        if (bindings == null) return true;
+        String sourceId = SourceIds.canonical(missing.sourceUri());
+        return bindings.getBindings(missing.key()).stream().anyMatch(b -> b.sourceId().equals(sourceId));
     }
 
     private boolean isSensitive(String key, Path file) {
