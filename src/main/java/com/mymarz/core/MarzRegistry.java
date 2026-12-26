@@ -6,15 +6,18 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.context.ApplicationEventPublisher;
 
+import java.util.AbstractList;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
+import java.util.Spliterator;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.function.Predicate;
@@ -30,7 +33,9 @@ import java.util.function.Predicate;
  * <p>Thread-safety: {@link ConcurrentHashMap} for the index,
  * {@link CopyOnWriteArrayList} for binding lists (writes are rare — only
  * during Spring context startup; reads are frequent — every time a source
- * change is detected). Writes to one binding are serialized on its reference.</p>
+ * change is detected). Writes to one binding are serialized on its reference, and
+ * removing the binding takes the same lock. So once {@link #unregister} or {@link #clear}
+ * returns, an update that was already running can no longer write to a removed binding.</p>
  *
  * @since 1.0.0
  */
@@ -47,7 +52,7 @@ public class MarzRegistry {
     // When a key changes, we look up this map ONCE and update the bindings
     // that belong to the source reporting the change.
     // ═══════════════════════════════════════════════════════════════════
-    private final Map<String, List<FieldBinding>> keyToBindings = new ConcurrentHashMap<>();
+    private final Map<String, Registrations> keyToBindings = new ConcurrentHashMap<>();
 
     private final ApplicationEventPublisher eventPublisher;
     private final TypeCoercer typeCoercer;
@@ -77,9 +82,9 @@ public class MarzRegistry {
         // The add happens inside compute so that it cannot race with unregister()
         // dropping a list that has just become empty.
         keyToBindings.compute(key, (k, existing) -> {
-            List<FieldBinding> bindings = existing != null ? existing : new CopyOnWriteArrayList<>();
-            bindings.add(binding);
-            return bindings;
+            Registrations registrations = existing != null ? existing : new Registrations();
+            registrations.entries.add(new Registration(binding));
+            return registrations;
         });
 
         // Never log the value here: a field registered later can make this setting sensitive.
@@ -110,6 +115,9 @@ public class MarzRegistry {
      * from the source) reverts the field to its {@code @Marz(defaultValue)} when one
      * is declared; otherwise the field retains its current value. A {@code null} is
      * never written to a primitive field.</p>
+     *
+     * <p><strong>Concurrent removal:</strong> a binding that is removed while this method runs
+     * is skipped. It is not written to, publishes no event and does not make the key fail.</p>
      *
      * @param sourceId    identifier for the source that detected the change; any spelling
      *                    accepted by {@link SourceIds#canonical}
@@ -158,19 +166,23 @@ public class MarzRegistry {
         changedKeys.forEach((key, newRawValue) -> {
             // Reverse index lookup — O(1). A key without bindings is normal: not every
             // key in a document is used by a @Marz field.
-            List<FieldBinding> all = getBindings(key);
+            Registrations all = keyToBindings.get(key);
+            if (all == null) return;
             Set<SettingId> applied = new HashSet<>();
             Set<SettingId> failed = new HashSet<>();
-            for (FieldBinding binding : all) {
+            for (Registration registration : all.entries) {
+                FieldBinding binding = registration.binding;
                 if (!recipients.test(binding)) continue;
 
                 // A value is as sensitive as the most careful field that reads it.
                 boolean sensitive = isSensitive(all, binding.sourceId());
                 SettingId setting = new SettingId(binding.sourceId(), key);
                 try {
-                    applyToBinding(sourceId, key, newRawValue, binding, sensitive);
+                    applyToBinding(sourceId, key, newRawValue, registration, sensitive);
                     applied.add(setting);
                 } catch (ApplyException ex) {
+                    // Nobody needs the value any more, so the source must not retry it.
+                    if (registration.retired) continue;
                     failed.add(setting);
                     failures.putIfAbsent(key, ex.reason);
                     logApplyFailure(setting, binding, ex);
@@ -191,10 +203,14 @@ public class MarzRegistry {
      * <p>The field is written first; the recorded state advances and the event is published
      * only if that write succeeds. Competing writers of one binding are serialized, so the
      * field and the recorded state always agree. Listeners run outside the lock so that a
-     * slow listener cannot block another writer.</p>
+     * slow listener cannot block another writer or the removal of a binding.</p>
+     *
+     * <p>Conversion also runs outside the lock, so the registration can be retired at any time
+     * before the write. That is checked under the lock, and a retired registration is skipped.</p>
      */
     private void applyToBinding(String sourceId, String key, String newRawValue,
-                                FieldBinding binding, boolean sensitive) throws ApplyException {
+                                Registration registration, boolean sensitive) throws ApplyException {
+        FieldBinding binding = registration.binding;
         String raw = newRawValue;
         if (raw == null) {
             // Removed key: revert to declared default if present, else retain current value.
@@ -217,7 +233,8 @@ public class MarzRegistry {
         }
 
         final Object oldValue;
-        synchronized (binding.ref()) {
+        synchronized (registration.lock) {
+            if (registration.retired) return;
             oldValue = binding.ref().get();
             if (Objects.equals(oldValue, coerced)) {
                 return; // no-op — protects against duplicate WatchService events
@@ -276,6 +293,59 @@ public class MarzRegistry {
         return bindings.stream().anyMatch(b -> b.sensitive() && b.sourceId().equals(sourceId));
     }
 
+    /**
+     * One call to {@link #register}. The same bean, or even the same {@link FieldBinding}, can be
+     * registered again after its removal, so an update that is still running must be able to tell
+     * the old registration from the new one.
+     */
+    private static final class Registration {
+        private final FieldBinding binding;
+        /** Shared by all registrations that write through the same reference. */
+        private final Object lock;
+        /** Changes once, under the lock, and never back. */
+        private volatile boolean retired;
+
+        Registration(FieldBinding binding) {
+            this.binding = binding;
+            this.lock = binding.ref() != null ? binding.ref() : this;
+        }
+
+        /** Waits for a write in progress. No write starts after this method returns. */
+        void retire() {
+            synchronized (lock) {
+                retired = true;
+            }
+        }
+    }
+
+    /**
+     * The registrations of one key, which callers see as a live, read-only list of bindings.
+     * Like the list behind it, it can be iterated while bindings are added and removed.
+     */
+    private static final class Registrations extends AbstractList<FieldBinding> {
+        private final List<Registration> entries = new CopyOnWriteArrayList<>();
+
+        @Override
+        public FieldBinding get(int index) {
+            return entries.get(index).binding;
+        }
+
+        @Override
+        public int size() {
+            return entries.size();
+        }
+
+        @Override
+        public Iterator<FieldBinding> iterator() {
+            return entries.stream().map(r -> r.binding).iterator();
+        }
+
+        @Override
+        public Spliterator<FieldBinding> spliterator() {
+            return entries.stream().map(r -> r.binding).spliterator();
+        }
+    }
+
     /** Carries the reason a value was not applied from the write to the dispatcher. */
     private static final class ApplyException extends Exception {
         private final ApplyFailure reason;
@@ -297,7 +367,8 @@ public class MarzRegistry {
      * @return list of bindings (never null, may be empty)
      */
     public List<FieldBinding> getBindings(String key) {
-        return keyToBindings.getOrDefault(key, Collections.emptyList());
+        List<FieldBinding> bindings = keyToBindings.get(key);
+        return bindings != null ? bindings : Collections.emptyList();
     }
 
     /**
@@ -381,6 +452,11 @@ public class MarzRegistry {
      * <p>Bean identity ({@code ==}), not {@code equals}, is used so that two distinct
      * instances of the same class are treated independently.</p>
      *
+     * <p>When this method returns, MARZ no longer writes to the removed bindings, also not
+     * from an update that was already running. It waits for a write in progress, but never
+     * for a listener or a conversion. The event of a write that completed before the removal
+     * can still arrive later.</p>
+     *
      * @param bean the destroyed bean whose bindings should be dropped
      * @return the number of bindings removed
      */
@@ -389,11 +465,17 @@ public class MarzRegistry {
         int[] removed = {0};
 
         for (String key : keyToBindings.keySet()) {
-            keyToBindings.computeIfPresent(key, (k, bindings) -> {
-                int before = bindings.size();
-                bindings.removeIf(b -> b.bean() == bean);
-                removed[0] += before - bindings.size();
-                return bindings.isEmpty() ? null : bindings;
+            // Retired inside compute, so that a concurrent unregister() or clear() cannot find the
+            // binding gone and return while it can still be written.
+            keyToBindings.computeIfPresent(key, (k, registrations) -> {
+                for (Registration registration : registrations.entries) {
+                    if (registration.binding.bean() == bean) {
+                        registration.retire();
+                        removed[0]++;
+                    }
+                }
+                registrations.entries.removeIf(r -> r.retired);
+                return registrations.isEmpty() ? null : registrations;
             });
         }
 
@@ -405,10 +487,16 @@ public class MarzRegistry {
     }
 
     /**
-     * Clear all registrations (used during shutdown).
+     * Clear all registrations (used during shutdown). The removed bindings are no longer
+     * written to when this method returns, as described for {@link #unregister}.
      */
     public void clear() {
-        keyToBindings.clear();
+        for (String key : keyToBindings.keySet()) {
+            keyToBindings.computeIfPresent(key, (k, registrations) -> {
+                registrations.entries.forEach(Registration::retire);
+                return null;
+            });
+        }
         failingSettings.clear();
         log.info("MarzRegistry cleared");
     }
