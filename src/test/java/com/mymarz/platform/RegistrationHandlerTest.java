@@ -8,6 +8,8 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.context.ApplicationEventPublisher;
 
 import java.lang.reflect.Field;
@@ -125,6 +127,24 @@ class RegistrationHandlerTest {
         assertThat(json).doesNotContain("top-secret");
     }
 
+    @ParameterizedTest(name = "sensitive field first: {0}")
+    @ValueSource(booleans = {true, false})
+    @DisplayName("REGISTER and HEARTBEAT keep masking a setting after its sensitive bean is removed")
+    void masksAfterSensitiveBeanIsRemoved(boolean sensitiveFirst) throws NoSuchFieldException {
+        Object removed = new Object();
+        if (sensitiveFirst) registerTestBinding(removed, "secrets.key", "synthetic-secret", String.class, true);
+        registerTestBinding("secrets.key", "synthetic-secret", String.class, false);
+        if (!sensitiveFirst) registerTestBinding(removed, "secrets.key", "synthetic-secret", String.class, true);
+        registry.unregister(removed);
+
+        handler.sendRegister();
+        handler.sendHeartbeat();
+
+        assertThat(sentMessages).hasSize(2).allSatisfy(json ->
+                assertThat(json).contains("***").doesNotContain("synthetic-secret"));
+        assertThat(sentMessages.get(0)).contains("\"sensitive\":true", "\"bindingCount\":1");
+    }
+
     @Test
     @DisplayName("onMessage returns null (no inbound processing)")
     void onMessageReturnsNull() {
@@ -159,10 +179,15 @@ class RegistrationHandlerTest {
     // ═══════════════════════════════════════════════════════════════════
 
     private void registerTestBinding(String key, Object value, Class<?> type, boolean sensitive) throws NoSuchFieldException {
+        registerTestBinding(this, key, value, type, sensitive);
+    }
+
+    private void registerTestBinding(Object bean, String key, Object value, Class<?> type,
+                                     boolean sensitive) throws NoSuchFieldException {
         // Use a real volatile field for the binding
         Field field = TestFieldHolder.class.getDeclaredField("testField");
         FieldBinding binding = new FieldBinding(
-                this, "TestBean", "testField", field,
+                bean, "TestBean", "testField", field,
                 new AtomicReference<>(value), type, key,
                 "file:///config.yml", sensitive
         );

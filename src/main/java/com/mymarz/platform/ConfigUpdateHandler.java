@@ -116,10 +116,11 @@ public class ConfigUpdateHandler implements PlatformMessageHandler {
         }
 
         // ── HOT PATH ──
+        Change change = describe(key, value);
         Optional<String> rejection = applyChange(key, value);
         if (rejection.isPresent()) return buildNack(changeId, key, rejection.get());
 
-        persist(Map.of(key, value));
+        persist(List.of(change));
         return buildAck(changeId, key);
     }
 
@@ -146,15 +147,16 @@ public class ConfigUpdateHandler implements PlatformMessageHandler {
         // Parse changes and apply each
         Map<String, String> changes = parseSimpleJsonMap(changesBlock);
         List<String> acks = new ArrayList<>();
-        Map<String, String> accepted = new LinkedHashMap<>();
+        List<Change> accepted = new ArrayList<>();
 
         for (var entry : changes.entrySet()) {
+            Change change = describe(entry.getKey(), entry.getValue());
             Optional<String> rejection = applyChange(entry.getKey(), entry.getValue());
             if (rejection.isPresent()) {
                 acks.add(buildNack(null, entry.getKey(), rejection.get()));
             } else {
                 acks.add(buildAck(null, entry.getKey()));
-                accepted.put(entry.getKey(), entry.getValue());
+                accepted.add(change);
             }
         }
 
@@ -197,30 +199,50 @@ public class ConfigUpdateHandler implements PlatformMessageHandler {
     // COLD PATH — async file persistence
     // ═══════════════════════════════════════════════════════════════════
 
+    /**
+     * A change as it was before it was applied. Its fields can be removed or replaced before the
+     * value is saved, and a value that was sensitive when it arrived must not be saved then.
+     *
+     * @param sensitive        whether the change targets a sensitive setting
+     * @param sensitiveSources all sources in which the key is sensitive
+     */
+    private record Change(String key, String value, boolean sensitive, Set<String> sensitiveSources) {}
+
+    private Change describe(String key, String value) {
+        Set<String> sensitiveSources = registry.getSensitiveSources(key);
+        return new Change(key, value, targetsAny(key, sensitiveSources), sensitiveSources);
+    }
+
+    private boolean targetsAny(String key, Set<String> sourceIds) {
+        return registry.getPlatformTargets(key, overrideLocalSources).stream()
+                .anyMatch(target -> sourceIds.contains(target.sourceId()));
+    }
+
     /** Save accepted values to the files that own them, leaving out sensitive settings. */
-    private void persist(Map<String, String> accepted) {
+    private void persist(List<Change> accepted) {
         if (!writeBackEnabled) return;
 
-        Map<String, Map<String, String>> byFile = new LinkedHashMap<>();
-        accepted.forEach((key, value) -> {
-            List<FieldBinding> targets = registry.getPlatformTargets(key, overrideLocalSources);
-            if (targets.stream().anyMatch(FieldBinding::sensitive)) return;
-            for (FieldBinding target : targets) {
-                if (target.sourceId().startsWith("file:")) {
-                    byFile.computeIfAbsent(target.sourceId(), id -> new LinkedHashMap<>()).put(key, value);
-                }
-            }
-        });
+        Map<String, List<Change>> byFile = new LinkedHashMap<>();
+        for (Change change : accepted) {
+            if (change.sensitive() || targetsAny(change.key(), registry.getSensitiveSources(change.key()))) continue;
+            registry.getPlatformTargets(change.key(), overrideLocalSources).stream()
+                    .map(FieldBinding::sourceId).filter(id -> id.startsWith("file:")).distinct()
+                    .forEach(id -> byFile.computeIfAbsent(id, i -> new ArrayList<>()).add(change));
+        }
         if (!byFile.isEmpty()) coldPathExecutor.submit(() -> byFile.forEach(this::writeToFile));
     }
 
-    private void writeToFile(String sourceId, Map<String, String> values) {
+    private void writeToFile(String sourceId, List<Change> changes) {
         Path file = FileConfigSource.resolveFilePath(sourceId);
         try {
             if (!Files.exists(file) || !Files.isWritable(file)) return;
             // A field that the platform may not change can still make the setting sensitive.
-            Map<String, String> writable = new LinkedHashMap<>(values);
-            writable.keySet().removeIf(key -> WriteTargets.isSensitive(registry, key, file));
+            Map<String, String> writable = new LinkedHashMap<>();
+            for (Change change : changes) {
+                if (WriteTargets.isAnyFile(change.sensitiveSources(), file)
+                        || WriteTargets.isSensitive(registry, change.key(), file)) continue;
+                writable.put(change.key(), change.value());
+            }
             int written = writer.write(file, writable);
             log.debug("Cold path: wrote {} key(s) to {}", written, file);
         } catch (Exception e) {

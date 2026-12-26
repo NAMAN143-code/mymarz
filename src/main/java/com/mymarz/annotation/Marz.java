@@ -142,6 +142,7 @@ public @interface Marz {
      * Whether this config value is sensitive (e.g., secrets, tokens, PII).
      * When {@code true}, MARZ masks values as {@code ***} in its log output, in
      * {@link com.mymarz.core.MarzEvent} and in platform reports, and never writes them to a file.
+     * It applies to every field that shares the source and key, until the last of them is removed.
      * This is protection against accidental disclosure, not a replacement for a secrets manager.
      *
      * @return true if value should be masked in logs (default: false)
