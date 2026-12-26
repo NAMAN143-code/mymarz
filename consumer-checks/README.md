@@ -29,3 +29,13 @@ mvn -f consumer-checks/pom.xml verify -Dreadonly.source=/tmp/marz-rw -Dreadonly.
 ```
 
 Add `-Dmarz.version=...` to check a published version.
+
+## Compile-time check
+
+[`processor`](processor) is a separate build that compiles valid and invalid `@Marz` fields, with and
+without the packaged annotation processor. It uses the Maven and Gradle setup of the main README:
+
+```bash
+consumer-checks/processor/check.sh maven 0.1.3
+consumer-checks/processor/check.sh gradle 0.1.3         # needs Gradle on the PATH
+```

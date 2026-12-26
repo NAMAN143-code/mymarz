@@ -36,6 +36,7 @@ jobs:
           VERSION=$(mvn -q -B help:evaluate -Dexpression=project.version -DforceStdout)
           mvn -B -f consumer-checks/pom.xml clean verify -Dmarz.version="$VERSION"
           mvn -B -f consumer-checks/pom.xml clean verify -Pactuator -Dmarz.version="$VERSION"
+          consumer-checks/processor/check.sh maven "$VERSION"
 
       - name: Publish to Maven Central
         run: mvn deploy -P release -B -DskipTests

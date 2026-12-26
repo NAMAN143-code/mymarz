@@ -151,6 +151,52 @@ private volatile boolean darkModeEnabled;   // Fields MUST be volatile
 
 Two more attributes are declared but have **no effect yet**: `safetyNetInterval` does not change how often a source is read, and `requiresApproval` does not block or delay any change.
 
+### Compile-time check (optional)
+
+MARZ always checks at startup that a `@Marz` field is `volatile` and neither `static` nor `final`. An annotation processor can report the same mistakes when you compile:
+
+```text
+@Marz field CheckoutSettings.checkoutEnabled must be volatile.
+Add 'volatile' before the field type.
+```
+
+It is a separate JAR with the classifier `processor`, and runs only if you add it to the annotation processor path. It generates no code, changes no classes, and is not part of your application at runtime.
+
+**Maven**
+
+```xml
+<plugin>
+    <groupId>org.apache.maven.plugins</groupId>
+    <artifactId>maven-compiler-plugin</artifactId>
+    <configuration>
+        <annotationProcessorPaths>
+            <path>
+                <groupId>com.mymarz</groupId>
+                <artifactId>marz-spring-boot-starter</artifactId>
+                <version>0.1.3</version>
+                <classifier>processor</classifier>
+            </path>
+            <!-- your other processors, for example Lombok -->
+        </annotationProcessorPaths>
+    </configuration>
+</plugin>
+```
+
+With `annotationProcessorPaths`, Maven no longer finds processors among your dependencies. If you use others, such as Lombok or `spring-boot-configuration-processor`, list them there too.
+
+**Gradle**
+
+```groovy
+dependencies {
+    implementation 'com.mymarz:marz-spring-boot-starter:0.1.3'
+    annotationProcessor 'com.mymarz:marz-spring-boot-starter:0.1.3:processor'
+}
+```
+
+For `@Marz` fields in test sources, add the same coordinates to `testAnnotationProcessor`. The Maven setup covers both.
+
+The compiler does not show local and anonymous classes to annotation processors, so mistakes there are still found at startup only.
+
 ### Supported Types
 
 `boolean`, `String`, `int`, `long`, `double`, and JSON objects (deserialized via Jackson).
@@ -206,7 +252,7 @@ MARZ reads your config files and does not change them. To let it add missing key
 
 | Pitfall | What happens | Fix |
 |---------|--------------|-----|
-| **Forgetting `volatile`** | App fails fast at startup with `IllegalStateException` | Every `@Marz` field **must** be declared `volatile` (`private volatile` is the convention). This is enforced — the JMM can't guarantee cross-thread visibility of a background write without it. Only `volatile` is required; the field may use any access modifier. |
+| **Forgetting `volatile`** | App fails fast at startup with `IllegalStateException` | Every `@Marz` field **must** be declared `volatile` (`private volatile` is the convention). This is enforced — the JMM can't guarantee cross-thread visibility of a background write without it. Only `volatile` is required; the field may use any access modifier. The optional [compile-time check](#compile-time-check-optional) finds it earlier. |
 | **AOP-proxied beans** (`@Transactional`, `@Cacheable`, `@Async`) | Fully supported | MARZ unwraps the proxy and binds the **target** instance, so initial values apply and swaps are visible through proxied methods. No action needed. |
 | **Non-singleton scope** (`prototype`, `request`, `session`) | App fails fast with an actionable message | `@Marz` is supported on **singleton** beans only in this release. Move the field to a singleton, or make the bean a singleton. Support for other scopes (via weak references, so short-lived instances aren't pinned) is planned for a future release. |
 | **Copying a value in a constructor or `@PostConstruct`** | The copy holds the field initializer and never changes | MARZ sets the first value *after* initialization callbacks. Read the field where you use it. A component that copied its settings at startup, such as a connection pool, needs its own code to reconfigure itself, for example in a `MarzEvent` listener. |
@@ -298,6 +344,7 @@ Your code reads a `volatile` field, without locks. Writes come from background t
 | `MarzBeanPostProcessor` | Spring lifecycle hook that scans and registers fields |
 | `MarzAutoConfiguration` | Spring Boot auto-configuration entry point |
 | `ConfigFormatParser` | YAML, JSON, and properties parsing |
+| `MarzFieldProcessor` | Optional compile-time check of `@Marz` fields, in a separate JAR |
 
 ## Requirements
 

@@ -13,7 +13,8 @@ import java.lang.annotation.Target;
  * configuration source without requiring a JVM restart. Thread-safety is
  * guaranteed via Java's {@code volatile} keyword — the field <strong>must</strong>
  * be declared {@code volatile}. The application will fail fast at startup
- * if a non-volatile field is annotated with {@code @Marz}.</p>
+ * if a non-volatile field is annotated with {@code @Marz}. An optional annotation
+ * processor reports the same mistake at compile time.</p>
  *
  * <p><strong>Read path:</strong> Application code reads the volatile field
  * directly (~5ns, zero IO, zero reflection). This is a standard JVM volatile
