@@ -189,6 +189,37 @@ class FileSourcesTest {
         }
     }
 
+    static class SharedKey {
+        @Marz(key = "limit", source = "file://target/live/a.yml", defaultValue = "3", max = "10")
+        volatile int narrow;
+        @Marz(key = "limit", source = "file://target/live/a.yml", defaultValue = "3", max = "100")
+        volatile int wide;
+    }
+
+    @EnableAutoConfiguration
+    @Import(SharedKey.class)
+    static class SharedKeyApp {}
+
+    @Test
+    @DisplayName("a file that becomes blank keeps a value that only some fields accepted")
+    void blankAfterPartlyAcceptedValue(CapturedOutput output) throws IOException {
+        Files.writeString(A, "{}");
+        try (var context = new SpringApplicationBuilder(SharedKeyApp.class).run()) {
+            SharedKey limits = context.getBean(SharedKey.class);
+            Files.writeString(A, "limit: 50\n");
+            eventually(() -> assertThat(limits.wide).isEqualTo(50));
+
+            Files.writeString(A, " \n");
+            eventually(() -> assertThat(output.getAll()).contains("a.yml was not accepted: the document is blank"));
+            assertThat(limits.narrow).isEqualTo(3);
+            assertThat(limits.wide).isEqualTo(50);
+
+            Files.writeString(A, "limit: 7\n");
+            eventually(() -> assertThat(limits.narrow).isEqualTo(7));
+            eventually(() -> assertThat(limits.wide).isEqualTo(7));
+        }
+    }
+
     // ── Write-back ──────────────────────────────────────────────────
 
     static class Defaults {

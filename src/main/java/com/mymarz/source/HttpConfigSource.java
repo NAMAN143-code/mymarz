@@ -172,7 +172,8 @@ public class HttpConfigSource implements ConfigSource {
     }
 
     private Map<String, String> parseBody(String body) {
-        if (body.isBlank() && !cachedState.isEmpty()) {
+        // A pending key counts as a setting: one of its fields may have accepted the value.
+        if (body.isBlank() && !(cachedState.isEmpty() && pendingKeys.isEmpty())) {
             throw new ConfigParseException("the response is blank (to remove every setting, return {})");
         }
         // Proxies and login pages can answer 200 with a page that is, by accident, valid YAML or

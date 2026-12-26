@@ -473,9 +473,10 @@ public class FileConfigSource implements ConfigSource {
     private Document load() throws IOException {
         byte[] bytes = Files.readAllBytes(filePath);
         String content = StandardCharsets.UTF_8.newDecoder().decode(ByteBuffer.wrap(bytes)).toString();
-        if (content.isBlank() && !cachedState.isEmpty()) {
+        if (content.isBlank() && !(cachedState.isEmpty() && pendingKeys.isEmpty())) {
             // Most writers truncate a file before filling it, so a blank file is far more
-            // likely to be half written than to mean "remove every setting".
+            // likely to be half written than to mean "remove every setting". A pending key
+            // counts as a setting: one of its fields may have accepted the value.
             throw new ConfigParseException(BLANK_DOCUMENT);
         }
         return new Document(Map.copyOf(parser.parseStrict(content, uri)), checksum(bytes));
