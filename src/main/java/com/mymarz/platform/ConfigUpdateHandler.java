@@ -1,8 +1,8 @@
 package com.mymarz.platform;
 
 import com.mymarz.core.ApplyFailure;
-import com.mymarz.core.FieldBinding;
 import com.mymarz.core.MarzRegistry;
+import com.mymarz.core.MarzRegistry.PlatformChange;
 import com.mymarz.core.Redaction;
 import com.mymarz.core.WriteTargets;
 import com.mymarz.source.ConfigFileWriter;
@@ -28,14 +28,18 @@ import java.util.concurrent.Executors;
  * MarzEvent published → CONFIG_ACK sent. The ACK is sent only when every targeted
  * field holds the new value.</p>
  *
+ * <p><strong>Replaced beans:</strong> a message changes only fields that were registered when it
+ * arrived. If all fields of a setting are removed before its turn, the change is dropped and
+ * answered with {@code KEY_NOT_FOUND}, even if a new field uses the same key by then.</p>
+ *
  * <p><strong>Scope:</strong> the platform may change fields declared with a platform
  * source. Changing a field that is bound to a file, classpath or HTTP source requires
  * {@code marz.platform.override-local-sources=true}.</p>
  *
  * <p><strong>Cold path</strong> (async, fire-and-forget, only with
  * {@code marz.write-back-enabled=true}): write accepted, non-sensitive values to the
- * local config file for crash resilience. The watcher sees that write and finds nothing
- * to change.</p>
+ * local config file for crash resilience, as long as a field that received them is registered.
+ * The watcher sees that write and finds nothing to change.</p>
  *
  * <p>Per ADR-003: HMAC validation is <em>mandatory</em>. The agent NEVER applies
  * a CONFIG_UPDATE without a valid signature.</p>
@@ -116,8 +120,8 @@ public class ConfigUpdateHandler implements PlatformMessageHandler {
         }
 
         // ── HOT PATH ──
-        Change change = describe(key, value);
-        Optional<String> rejection = applyChange(key, value);
+        PlatformChange change = registry.acceptPlatformChange(key, value, overrideLocalSources);
+        Optional<String> rejection = applyChange(change);
         if (rejection.isPresent()) return buildNack(changeId, key, rejection.get());
 
         persist(List.of(change));
@@ -144,18 +148,20 @@ public class ConfigUpdateHandler implements PlatformMessageHandler {
             return buildNack(null, null, "HMAC_INVALID");
         }
 
-        // Parse changes and apply each
-        Map<String, String> changes = parseSimpleJsonMap(changesBlock);
+        // Settle which fields each change is for before the first one is applied, because
+        // listeners can replace beans in between
+        List<PlatformChange> changes = new ArrayList<>();
+        parseSimpleJsonMap(changesBlock).forEach((key, value) ->
+                changes.add(registry.acceptPlatformChange(key, value, overrideLocalSources)));
         List<String> acks = new ArrayList<>();
-        List<Change> accepted = new ArrayList<>();
+        List<PlatformChange> accepted = new ArrayList<>();
 
-        for (var entry : changes.entrySet()) {
-            Change change = describe(entry.getKey(), entry.getValue());
-            Optional<String> rejection = applyChange(entry.getKey(), entry.getValue());
+        for (PlatformChange change : changes) {
+            Optional<String> rejection = applyChange(change);
             if (rejection.isPresent()) {
-                acks.add(buildNack(null, entry.getKey(), rejection.get()));
+                acks.add(buildNack(null, change.key(), rejection.get()));
             } else {
-                acks.add(buildAck(null, entry.getKey()));
+                acks.add(buildAck(null, change.key()));
                 accepted.add(change);
             }
         }
@@ -174,17 +180,21 @@ public class ConfigUpdateHandler implements PlatformMessageHandler {
     // ═══════════════════════════════════════════════════════════════════
 
     /**
-     * @return the reason the change was rejected, or empty when every targeted field was updated
+     * @return the reason the change was rejected, or empty when every targeted field that is still
+     *         registered was updated, and there was at least one
      */
-    private Optional<String> applyChange(String key, String value) {
+    private Optional<String> applyChange(PlatformChange change) {
+        String key = change.key();
         String rejection = null;
-        if (registry.getBindings(key).isEmpty()) {
+        if (!change.isBound()) {
             rejection = "KEY_NOT_FOUND";
-        } else if (registry.getPlatformTargets(key, overrideLocalSources).isEmpty()) {
+        } else if (!change.hasTargets()) {
             rejection = "SOURCE_NOT_ALLOWED";
         } else {
-            ApplyFailure failure = registry.onPlatformChange(Map.of(key, value), overrideLocalSources).get(key);
-            if (failure != null) rejection = failure.name();
+            Objects.requireNonNull(change.value(), "a platform change needs a value");
+            Optional<ApplyFailure> failure = change.apply();
+            if (failure.isPresent()) rejection = failure.get().name();
+            else if (!change.isApplied()) rejection = "KEY_NOT_FOUND"; // its fields are gone
         }
 
         if (rejection != null) {
@@ -199,48 +209,38 @@ public class ConfigUpdateHandler implements PlatformMessageHandler {
     // COLD PATH — async file persistence
     // ═══════════════════════════════════════════════════════════════════
 
-    /**
-     * A change as it was before it was applied. Its fields can be removed or replaced before the
-     * value is saved, and a value that was sensitive when it arrived must not be saved then.
-     *
-     * @param sensitive        whether the change targets a sensitive setting
-     * @param sensitiveSources all sources in which the key is sensitive
-     */
-    private record Change(String key, String value, boolean sensitive, Set<String> sensitiveSources) {}
-
-    private Change describe(String key, String value) {
-        Set<String> sensitiveSources = registry.getSensitiveSources(key);
-        return new Change(key, value, targetsAny(key, sensitiveSources), sensitiveSources);
-    }
-
-    private boolean targetsAny(String key, Set<String> sourceIds) {
-        return registry.getPlatformTargets(key, overrideLocalSources).stream()
-                .anyMatch(target -> sourceIds.contains(target.sourceId()));
-    }
-
     /** Save accepted values to the files that own them, leaving out sensitive settings. */
-    private void persist(List<Change> accepted) {
+    private void persist(List<PlatformChange> accepted) {
         if (!writeBackEnabled) return;
 
-        Map<String, List<Change>> byFile = new LinkedHashMap<>();
-        for (Change change : accepted) {
-            if (change.sensitive() || targetsAny(change.key(), registry.getSensitiveSources(change.key()))) continue;
-            registry.getPlatformTargets(change.key(), overrideLocalSources).stream()
-                    .map(FieldBinding::sourceId).filter(id -> id.startsWith("file:")).distinct()
+        Map<String, List<PlatformChange>> byFile = new LinkedHashMap<>();
+        for (PlatformChange change : accepted) {
+            if (isSensitiveNow(change.key())) continue;
+            change.getSourcesToSave().stream().filter(id -> id.startsWith("file:"))
                     .forEach(id -> byFile.computeIfAbsent(id, i -> new ArrayList<>()).add(change));
         }
         if (!byFile.isEmpty()) coldPathExecutor.submit(() -> byFile.forEach(this::writeToFile));
     }
 
-    private void writeToFile(String sourceId, List<Change> changes) {
+    /** @return whether the key is sensitive for a field that the platform may change, in any source */
+    private boolean isSensitiveNow(String key) {
+        Set<String> sensitiveSources = registry.getSensitiveSources(key);
+        return registry.getPlatformTargets(key, overrideLocalSources).stream()
+                .anyMatch(target -> sensitiveSources.contains(target.sourceId()));
+    }
+
+    private void writeToFile(String sourceId, List<PlatformChange> changes) {
         Path file = FileConfigSource.resolveFilePath(sourceId);
         try {
             if (!Files.exists(file) || !Files.isWritable(file)) return;
             // A field that the platform may not change can still make the setting sensitive.
             Map<String, String> writable = new LinkedHashMap<>();
-            for (Change change : changes) {
-                if (WriteTargets.isAnyFile(change.sensitiveSources(), file)
-                        || WriteTargets.isSensitive(registry, change.key(), file)) continue;
+            for (PlatformChange change : changes) {
+                // Beans can have been replaced since the change was applied. The remaining fields are
+                // checked last, because all of them can be replaced after the check for sensitive ones.
+                if (WriteTargets.isAnyFile(change.getSensitiveSources(), file)
+                        || WriteTargets.isSensitive(registry, change.key(), file)
+                        || !change.getSourcesToSave().contains(sourceId)) continue;
                 writable.put(change.key(), change.value());
             }
             int written = writer.write(file, writable);

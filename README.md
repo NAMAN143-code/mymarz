@@ -246,7 +246,7 @@ Bounds are strings so that every `long` can be written exactly. On a `double` fi
 | Key **removed** from the source at runtime | If `defaultValue` is declared, the field **reverts to it**; otherwise the field **retains its current value**. A removed key never writes `null` to a primitive field. |
 | Value can't be converted (e.g. `"abc"` for an `int`) or is outside the [permitted range](#permitted-range) | The field keeps its value, a failure `MarzEvent` is published, and the key is retried — other keys in the same update still apply. |
 
-MARZ reads your config files and does not change them. To let it add missing keys with their `defaultValue` at startup, set `marz.write-back-enabled: true`. A default is written only if it could be converted and was applied to the field. It goes to the file the field reads, which for a field without its own `source` is `marz.default-source`. A key that is already in the file is never replaced at startup, even if its value cannot be used. A setting is not written if any field bound to it is `sensitive`, or if its fields declare different defaults. Rewriting a YAML file loses its comments.
+MARZ reads your config files and does not change them. To let it add missing keys with their `defaultValue` at startup, set `marz.write-back-enabled: true`. A default is written only if it could be converted and was applied to the field. It goes to the file the field reads, which for a field without its own `source` is `marz.default-source`. A key that is already in the file is never replaced at startup, even if its value cannot be used. A setting is not written if any field bound to it is `sensitive`, or if its fields declare different defaults. A default is not written either once the bean that declared it is gone. Rewriting a YAML file loses its comments.
 
 ## Common Pitfalls
 
@@ -326,7 +326,7 @@ marz:
     override-local-sources: false  # Let the platform change fields bound to files or HTTP (default: false)
 ```
 
-While connected, the agent sends the host name and IP address, the application name, the source locations, and the current values of settings that are not marked `sensitive`. The platform can change only fields declared with a platform source, unless you set `override-local-sources: true`.
+While connected, the agent sends the host name and IP address, the application name, the source locations, and the current values of settings that are not marked `sensitive`. The platform can change only fields declared with a platform source, unless you set `override-local-sources: true`. A platform message changes only beans that existed when it arrived. A bean created while the message is applied gets the next change.
 
 ## Thread Safety
 

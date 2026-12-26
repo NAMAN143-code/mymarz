@@ -257,7 +257,7 @@ public class MarzBeanPostProcessor implements DestructionAwareBeanPostProcessor,
             // Only now is the default known to be usable. It belongs to the source that was read,
             // which is not always the one the annotation names.
             if (initial.fillsMissingKey() && selfRegistrar != null && !annotation.sensitive()) {
-                selfRegistrar.recordMissing(annotation.key(), annotation.defaultValue(), source.sourceId());
+                selfRegistrar.recordMissing(binding, registry);
             }
         } catch (IllegalStateException e) {
             throw e; // Fail-fast: volatile/static/final/scope/range violations must crash the app
