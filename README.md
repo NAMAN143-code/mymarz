@@ -325,12 +325,12 @@ marz:
     allow-loopback-http: false       # With https-only, still accept http:// to localhost, for development
 ```
 
-- **Size.** The limit counts the bytes of the body as they arrive, and applies to the first load and to every poll. A response over the limit is handled like a failed request: the transfer is closed, nothing of it is used, and every field keeps its value. At startup, the fields take their defaults. **If a document is larger than 1 MiB, set `max-response-bytes` before you upgrade.** For YAML there is also the parser's own limit of 3,145,728 characters.
+- **Size.** The limit counts the bytes of the body as they arrive, and applies to the first load and to every poll. A response over the limit is handled like a failed request: the transfer is closed, nothing of it is used, and every field keeps its value. At startup, the fields take their defaults. **Before you upgrade, check the size of your documents. If one is larger than 1 MiB, set `max-response-bytes` first:** a running application would keep its last settings, but one that starts would use its defaults. For YAML there is also the parser's own limit of 3,145,728 characters.
 - **Time.** A response must be complete within 10 seconds, from connecting to the last byte. This is not configurable.
-- **Transport.** By default, `http://` sources work as before. With `https-only: true`, a field or `marz.default-source` with an `http://` URL stops the startup with an `InsecureSourceException`, before any request is sent. An HTTPS source that is only offline does not stop it. `allow-loopback-http` accepts `localhost`, `127.0.0.0/8` and `[::1]`, but no other name that leads to this machine.
+- **Transport.** By default, `http://` sources work as before. **For production, we recommend `https-only: true` with `allow-loopback-http: false`,** because plain HTTP lets anyone on the network path change your settings. With `https-only: true`, a field or `marz.default-source` with an `http://` URL stops the startup with an `InsecureSourceException`, before any request is sent. An HTTPS source that is only offline does not stop it. `allow-loopback-http` accepts `localhost`, `127.0.0.0/8` and `[::1]`, but no other name that leads to this machine.
 - Redirects are not followed, and certificates and host names are checked as usual in Java.
 
-These settings do not apply to the platform connection.
+These settings do not apply to the WebSocket connection to the platform.
 
 ### Platform connection (experimental)
 
@@ -346,6 +346,16 @@ marz:
 
 While connected, the agent sends the host name and IP address, the application name, the source locations, and the current values of settings that are not marked `sensitive`. The platform can change only fields declared with a platform source, unless you set `override-local-sources: true`. A platform message changes only beans that existed when it arrived, for all of its keys. A bean created while the message is applied gets the next change.
 
+**The platform server does not support this message format yet.** An application can be shown as online, and its heartbeats can be acknowledged, although none of its settings were stored and `agreement` was ignored. This section describes what the starter sends. Before you rely on it, check that your receiver supports it.
+
+#### How values are written
+
+Every message is standard JSON:
+
+- `NaN` and the infinities, which JSON has no numbers for, are the strings `"NaN"`, `"Infinity"` and `"-Infinity"`. In `REGISTER`, `type` tells them from a text setting.
+- Arrays, lists and maps are JSON arrays and objects. The same rules apply to their elements.
+- An object of another class is a string with the result of its `toString()`.
+
 #### Settings whose fields disagree
 
 Fields that share a source and key can hold different values, for example when one of them rejected a value outside its [permitted range](#permitted-range). Such a setting has no single value, so neither message reports one:
@@ -358,9 +368,11 @@ Fields that share a source and key can hold different values, for example when o
 | Any of these, if the setting is `sensitive` | `currentValue` is `***`, and `agreement` as above | `values` contains `***`, and `agreement` as above |
 | Read the key from more than one source | One entry for each source | The key is not in the message |
 
-A receiver that keeps the last value of a key must drop it when `agreement` names the key. The next message without the key in `agreement` has the new common value. `agreement` is absent when it has nothing to report, so an application whose fields agree sends the same messages as before.
+A receiver that keeps the last value of a key must drop it when `agreement` names the key. The next message without the key in `agreement` has the new common value. `agreement` is absent when it has nothing to report, so a message about fields that agree has the same structure as before.
 
-In Java, `MarzRegistry.getSettingStates()` returns the same information. `getSettingSnapshots()` and `getStateSnapshot()` leave out settings without a common value.
+In Java, use `MarzRegistry.getSettingStates()`, which returns the state of every setting. `getSettingStatesByKey()` does the same by key, without the keys that are read from more than one source.
+
+**When you upgrade:** `getSettingSnapshots()` and `getStateSnapshot()` now leave out settings whose fields disagree, where they used to return the value of one field. Check with `containsKey` before you use an entry: a setting whose fields all hold `null` is still included.
 
 ## Thread Safety
 

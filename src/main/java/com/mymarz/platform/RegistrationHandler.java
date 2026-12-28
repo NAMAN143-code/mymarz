@@ -9,10 +9,12 @@ import com.mymarz.core.SourceIds;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import java.lang.reflect.Array;
 import java.net.InetAddress;
 import java.time.Instant;
 import java.util.*;
 import java.util.concurrent.*;
+import java.util.regex.Pattern;
 
 /**
  * Handles REGISTER and HEARTBEAT message flows with the MARZ Platform.
@@ -34,6 +36,8 @@ public class RegistrationHandler implements PlatformMessageHandler {
 
     private static final Logger log = LoggerFactory.getLogger(RegistrationHandler.class);
     private static final String MASKED = Redaction.MASK;
+    /** What JSON permits as a number. NaN and the infinities are not among them. */
+    private static final Pattern JSON_NUMBER = Pattern.compile("-?(0|[1-9]\\d*)(\\.\\d+)?([eE][+-]?\\d+)?");
 
     private final MarzRegistry registry;
     private final PlatformAgent agent;
@@ -248,6 +252,10 @@ public class RegistrationHandler implements PlatformMessageHandler {
     /**
      * Simple JSON serializer for platform messages.
      * Avoids Jackson dependency — the library stays zero-dep.
+     *
+     * <p>Arrays become JSON arrays. A number that JSON cannot represent becomes a string, such as {@code "NaN"}
+     * or {@code "-Infinity"}, because one bad value would make the whole message unreadable. Objects of other types
+     * become their text.</p>
      */
     static String toJson(Map<String, Object> map) {
         StringBuilder sb = new StringBuilder("{");
@@ -268,7 +276,7 @@ public class RegistrationHandler implements PlatformMessageHandler {
             sb.append("null");
         } else if (value instanceof String s) {
             sb.append("\"").append(escapeJson(s)).append("\"");
-        } else if (value instanceof Number || value instanceof Boolean) {
+        } else if (value instanceof Boolean || value instanceof Number && JSON_NUMBER.matcher(value.toString()).matches()) {
             sb.append(value);
         } else if (value instanceof Map<?, ?> map) {
             sb.append(toJson((Map<String, Object>) map));
@@ -281,16 +289,34 @@ public class RegistrationHandler implements PlatformMessageHandler {
                 appendJsonValue(sb, item);
             }
             sb.append("]");
+        } else if (value.getClass().isArray()) {
+            sb.append("[");
+            for (int i = 0; i < Array.getLength(value); i++) {
+                if (i > 0) sb.append(",");
+                appendJsonValue(sb, Array.get(value, i));
+            }
+            sb.append("]");
         } else {
             sb.append("\"").append(escapeJson(String.valueOf(value))).append("\"");
         }
     }
 
     private static String escapeJson(String s) {
-        return s.replace("\\", "\\\\")
-                .replace("\"", "\\\"")
-                .replace("\n", "\\n")
-                .replace("\r", "\\r")
-                .replace("\t", "\\t");
+        StringBuilder sb = new StringBuilder(s.length());
+        for (int i = 0; i < s.length(); i++) {
+            char c = s.charAt(i);
+            switch (c) {
+                case '\\' -> sb.append("\\\\");
+                case '"' -> sb.append("\\\"");
+                case '\n' -> sb.append("\\n");
+                case '\r' -> sb.append("\\r");
+                case '\t' -> sb.append("\\t");
+                default -> {
+                    if (c < 0x20) sb.append(String.format("\\u%04x", (int) c));
+                    else sb.append(c);
+                }
+            }
+        }
+        return sb.toString();
     }
 }
