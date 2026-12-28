@@ -1,11 +1,13 @@
 package com.mymarz.core;
 
+import com.mymarz.source.ConfigFileWriter;
 import com.mymarz.type.MarzRangeException;
 import com.mymarz.type.TypeCoercer;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.context.ApplicationEventPublisher;
 
+import java.io.IOException;
 import java.util.AbstractList;
 import java.util.ArrayList;
 import java.util.Collections;
@@ -39,6 +41,11 @@ import java.util.stream.Collectors;
  * removing the binding takes the same lock. So once {@link #unregister} or {@link #clear}
  * returns, an update that was already running can no longer write to a removed binding.</p>
  *
+ * <p>Registrations are added and removed under one lock for all keys. A platform message takes its
+ * targets for all of its keys under that lock, and a config file is replaced under it, so neither
+ * can see one key before and another key after a change to the registrations. The lock is never held
+ * while a value is converted, a field is written or a listener runs.</p>
+ *
  * <p>Sensitivity: a setting (source and key) is masked as soon as one of its fields is sensitive.
  * It stays masked until its last field is removed, also when the sensitive field goes first,
  * because the remaining fields still hold the value.</p>
@@ -59,6 +66,12 @@ public class MarzRegistry {
     // that belong to the source reporting the change.
     // ═══════════════════════════════════════════════════════════════════
     private final Map<String, Registrations> keyToBindings = new ConcurrentHashMap<>();
+
+    /**
+     * Held while registrations are added or removed. Never wait for {@link Registration#lock} while
+     * holding it: that one can be held by application code, for example an {@code equals} method.
+     */
+    private final Object registrationLock = new Object();
 
     private final ApplicationEventPublisher eventPublisher;
     private final TypeCoercer typeCoercer;
@@ -85,13 +98,13 @@ public class MarzRegistry {
      * @param binding the field binding (bean + AtomicReference + metadata)
      */
     public void register(String key, FieldBinding binding) {
-        // The add happens inside compute so that it cannot race with unregister()
-        // dropping a list that has just become empty.
-        keyToBindings.compute(key, (k, existing) -> {
-            Registrations registrations = existing != null ? existing : new Registrations();
-            registrations.add(new Registration(binding));
-            return registrations;
-        });
+        synchronized (registrationLock) {
+            keyToBindings.compute(key, (k, existing) -> {
+                Registrations registrations = existing != null ? existing : new Registrations();
+                registrations.add(new Registration(binding));
+                return registrations;
+            });
+        }
 
         // Never log the value here: a field registered later can make this setting sensitive.
         log.info("Registered @Marz field: {}.{} key='{}'",
@@ -158,17 +171,40 @@ public class MarzRegistry {
      * @return the keys that failed, with the reason; empty when everything applied
      */
     public Map<String, ApplyFailure> onPlatformChange(Map<String, String> changes, boolean overrideLocalSources) {
-        List<PlatformChange> accepted = new ArrayList<>();
-        changes.forEach((key, value) -> accepted.add(acceptPlatformChange(key, value, overrideLocalSources)));
         Map<String, ApplyFailure> failures = new LinkedHashMap<>();
-        accepted.forEach(change -> change.apply().ifPresent(failure -> failures.put(change.key, failure)));
+        acceptPlatformChanges(changes, overrideLocalSources).forEach(change -> change.apply().ifPresent(failure -> failures.put(change.key, failure)));
         return failures;
     }
 
     /**
-     * Tie a change from the MARZ Platform to the fields that are registered now, without applying it
-     * yet. Accept all changes of a message before applying the first one: a listener or converter
-     * that runs meanwhile can replace the fields of a later key.
+     * Tie the changes of one message from the MARZ Platform to the fields that are registered now,
+     * without applying them yet. The fields of all keys are taken at the same moment: a field that is
+     * registered later, by any thread, is not changed, whichever key it uses.
+     *
+     * @param changes              map of key to new raw value
+     * @param overrideLocalSources as for {@link #onPlatformChange}
+     * @return one change for each key, in the order of the map, to be applied with {@link PlatformChange#apply}
+     * @since 0.1.3
+     */
+    public List<PlatformChange> acceptPlatformChanges(Map<String, String> changes, boolean overrideLocalSources) {
+        // Copied first, so that no code of the caller runs under the lock
+        Map<String, String> values = new LinkedHashMap<>(changes);
+        Map<String, List<Registration>> registered = new HashMap<>();
+        synchronized (registrationLock) {
+            for (String key : values.keySet()) {
+                Registrations all = keyToBindings.get(key);
+                registered.put(key, all != null ? List.copyOf(all.entries) : List.of());
+            }
+        }
+        List<PlatformChange> accepted = new ArrayList<>();
+        values.forEach((key, value) -> accepted.add(
+                new PlatformChange(key, value, registered.get(key), platformMayChange(overrideLocalSources))));
+        return accepted;
+    }
+
+    /**
+     * Accept a message with a single change. Changes that arrive together must be accepted together,
+     * with {@link #acceptPlatformChanges}.
      *
      * @param key                  the config key
      * @param value                the new raw value
@@ -177,9 +213,7 @@ public class MarzRegistry {
      * @since 0.1.3
      */
     public PlatformChange acceptPlatformChange(String key, String value, boolean overrideLocalSources) {
-        Registrations all = keyToBindings.get(key);
-        return new PlatformChange(key, value, all != null ? List.copyOf(all.entries) : List.of(),
-                platformMayChange(overrideLocalSources));
+        return acceptPlatformChanges(Collections.singletonMap(key, value), overrideLocalSources).get(0);
     }
 
     /**
@@ -457,11 +491,10 @@ public class MarzRegistry {
      */
     private static final class Registrations extends AbstractList<FieldBinding> {
         private final List<Registration> entries = new CopyOnWriteArrayList<>();
+        /** Replaced whenever a registration is added or removed. Guarded by {@link MarzRegistry#registrationLock}. */
+        private Object version = new Object();
 
-        /**
-         * Add a registration, so that all fields of its setting are masked if one of them is.
-         * Calls for one key must not overlap.
-         */
+        /** Add a registration, so that all fields of its setting are masked if one of them is. */
         void add(Registration added) {
             List<Registration> siblings = entries.stream()
                     .filter(r -> r.binding.sourceId().equals(added.binding.sourceId())).toList();
@@ -470,6 +503,16 @@ public class MarzRegistry {
                 siblings.forEach(r -> r.state.masked = true);
             }
             entries.add(added);
+            version = new Object();
+        }
+
+        /** Remove the matching registrations that have been retired. */
+        int removeRetired(Predicate<Registration> which) {
+            int before = entries.size();
+            entries.removeIf(r -> r.state.retired && which.test(r));
+            int removed = before - entries.size();
+            if (removed > 0) version = new Object();
+            return removed;
         }
 
         @Override
@@ -537,6 +580,41 @@ public class MarzRegistry {
         if (registrations == null) return null;
         return registrations.entries.stream().filter(r -> r.binding == binding)
                 .map(r -> r.state).findFirst().orElse(null);
+    }
+
+    // ═══════════════════════════════════════════════════════════════════
+    // WRITE-BACK — see WriteTargets.save
+    // ═══════════════════════════════════════════════════════════════════
+
+    /** @return for each key, what {@link #commitIfUnchanged} needs to notice a later change to its registrations */
+    Map<String, Object> versionsOf(Set<String> keys) {
+        Map<String, Object> versions = new HashMap<>();
+        synchronized (registrationLock) {
+            for (String key : keys) versions.put(key, versionOf(key));
+        }
+        return versions;
+    }
+
+    /**
+     * Replace a config file, unless a field of one of its keys has been registered or removed since the
+     * versions were taken. No field is registered or removed while the file is replaced. The update must
+     * be complete by now, because all registrations wait for it.
+     *
+     * @return the keys whose registrations have changed; the file is replaced only if there are none
+     */
+    Set<String> commitIfUnchanged(Map<String, Object> versions, ConfigFileWriter.Update update) throws IOException {
+        synchronized (registrationLock) {
+            Set<String> changed = versions.entrySet().stream()
+                    .filter(e -> versionOf(e.getKey()) != e.getValue())
+                    .map(Map.Entry::getKey).collect(Collectors.toSet());
+            if (changed.isEmpty()) update.commit();
+            return changed;
+        }
+    }
+
+    private Object versionOf(String key) {
+        Registrations registrations = keyToBindings.get(key);
+        return registrations != null ? registrations.version : null;
     }
 
     /**
@@ -631,28 +709,12 @@ public class MarzRegistry {
      */
     public int unregister(Object bean) {
         if (bean == null) return 0;
-        int[] removed = {0};
-
-        for (String key : keyToBindings.keySet()) {
-            // Retired inside compute, so that a concurrent unregister() or clear() cannot find the
-            // binding gone and return while it can still be written.
-            keyToBindings.computeIfPresent(key, (k, registrations) -> {
-                for (Registration registration : registrations.entries) {
-                    if (registration.binding.bean() == bean) {
-                        registration.retire();
-                        removed[0]++;
-                    }
-                }
-                registrations.entries.removeIf(r -> r.state.retired);
-                return registrations.isEmpty() ? null : registrations;
-            });
-        }
-
-        if (removed[0] > 0) {
+        int removed = remove(r -> r.binding.bean() == bean);
+        if (removed > 0) {
             log.debug("Unregistered {} @Marz binding(s) for destroyed bean {}",
-                    removed[0], bean.getClass().getName());
+                    removed, bean.getClass().getName());
         }
-        return removed[0];
+        return removed;
     }
 
     /**
@@ -660,14 +722,27 @@ public class MarzRegistry {
      * written to when this method returns, as described for {@link #unregister}.
      */
     public void clear() {
-        for (String key : keyToBindings.keySet()) {
-            keyToBindings.computeIfPresent(key, (k, registrations) -> {
-                registrations.entries.forEach(Registration::retire);
-                return null;
-            });
-        }
+        remove(r -> true);
         failingSettings.clear();
         log.info("MarzRegistry cleared");
+    }
+
+    /** @return the number of registrations that this call removed */
+    private int remove(Predicate<Registration> which) {
+        // Retired while still listed, so that a concurrent call cannot find a registration gone and
+        // return while it can still be written. This can wait, so it is done without the lock.
+        keyToBindings.values().forEach(registrations ->
+                registrations.entries.stream().filter(which).forEach(Registration::retire));
+        int[] removed = {0};
+        synchronized (registrationLock) {
+            for (String key : keyToBindings.keySet()) {
+                keyToBindings.computeIfPresent(key, (k, registrations) -> {
+                    removed[0] += registrations.removeRetired(which);
+                    return registrations.isEmpty() ? null : registrations;
+                });
+            }
+        }
+        return removed[0];
     }
 
     /**

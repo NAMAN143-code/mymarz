@@ -19,6 +19,7 @@ import java.time.Instant;
 import java.util.*;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.stream.Collectors;
 
 /**
  * Handles CONFIG_UPDATE and CONFIG_SYNC messages from the MARZ Platform.
@@ -38,7 +39,8 @@ import java.util.concurrent.Executors;
  *
  * <p><strong>Cold path</strong> (async, fire-and-forget, only with
  * {@code marz.write-back-enabled=true}): write accepted, non-sensitive values to the
- * local config file for crash resilience, as long as a field that received them is registered.
+ * local config file for crash resilience, if a field that received them is still registered when
+ * the file is replaced.
  * The watcher sees that write and finds nothing to change.</p>
  *
  * <p>Per ADR-003: HMAC validation is <em>mandatory</em>. The agent NEVER applies
@@ -148,11 +150,10 @@ public class ConfigUpdateHandler implements PlatformMessageHandler {
             return buildNack(null, null, "HMAC_INVALID");
         }
 
-        // Settle which fields each change is for before the first one is applied, because
-        // listeners can replace beans in between
-        List<PlatformChange> changes = new ArrayList<>();
-        parseSimpleJsonMap(changesBlock).forEach((key, value) ->
-                changes.add(registry.acceptPlatformChange(key, value, overrideLocalSources)));
+        // Settle which fields the whole message is for before the first change is applied, because
+        // listeners and other threads can replace beans in between
+        List<PlatformChange> changes =
+                registry.acceptPlatformChanges(parseSimpleJsonMap(changesBlock), overrideLocalSources);
         List<String> acks = new ArrayList<>();
         List<PlatformChange> accepted = new ArrayList<>();
 
@@ -233,21 +234,27 @@ public class ConfigUpdateHandler implements PlatformMessageHandler {
         Path file = FileConfigSource.resolveFilePath(sourceId);
         try {
             if (!Files.exists(file) || !Files.isWritable(file)) return;
-            // A field that the platform may not change can still make the setting sensitive.
-            Map<String, String> writable = new LinkedHashMap<>();
-            for (PlatformChange change : changes) {
-                // Beans can have been replaced since the change was applied. The remaining fields are
-                // checked last, because all of them can be replaced after the check for sensitive ones.
-                if (WriteTargets.isAnyFile(change.getSensitiveSources(), file)
-                        || WriteTargets.isSensitive(registry, change.key(), file)
-                        || !change.getSourcesToSave().contains(sourceId)) continue;
-                writable.put(change.key(), change.value());
-            }
-            int written = writer.write(file, writable);
+            Set<String> keys = changes.stream().map(PlatformChange::key).collect(Collectors.toSet());
+            int written = WriteTargets.save(registry, keys, () -> writableNow(sourceId, file, changes),
+                    values -> writer.prepare(file, values));
             log.debug("Cold path: wrote {} key(s) to {}", written, file);
         } catch (Exception e) {
             log.warn("Cold path write failed for {}: {}", file, Redaction.cause(e));
         }
+    }
+
+    private Map<String, String> writableNow(String sourceId, Path file, List<PlatformChange> changes) {
+        // A field that the platform may not change can still make the setting sensitive.
+        Map<String, String> writable = new LinkedHashMap<>();
+        for (PlatformChange change : changes) {
+            // Beans can have been replaced since the change was applied. The remaining fields are
+            // checked last, because all of them can be replaced after the check for sensitive ones.
+            if (WriteTargets.isAnyFile(change.getSensitiveSources(), file)
+                    || WriteTargets.isSensitive(registry, change.key(), file)
+                    || !change.getSourcesToSave().contains(sourceId)) continue;
+            writable.put(change.key(), change.value());
+        }
+        return writable;
     }
 
     // ═══════════════════════════════════════════════════════════════════
