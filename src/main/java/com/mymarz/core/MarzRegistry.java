@@ -348,7 +348,8 @@ public class MarzRegistry {
      * slow listener cannot block another writer or the removal of a binding.</p>
      *
      * <p>Conversion also runs outside the lock, so the registration can be retired at any time
-     * before the write. That is checked under the lock, and a retired registration is skipped.</p>
+     * before the write. That is checked under the lock, and again after the old and new values are compared,
+     * because an {@code equals} method can remove the binding. A retired registration is skipped.</p>
      *
      * @return false if the registration was skipped
      */
@@ -380,9 +381,10 @@ public class MarzRegistry {
         synchronized (registration.lock) {
             if (registration.state.retired) return false;
             oldValue = binding.ref().get();
-            if (Objects.equals(oldValue, coerced)) {
-                return true; // no-op — protects against duplicate WatchService events
-            }
+            boolean unchanged = Objects.equals(oldValue, coerced);
+            // The comparison can run application code, which can remove this binding on the same thread.
+            if (registration.state.retired) return false;
+            if (unchanged) return true; // no-op — protects against duplicate WatchService events
             if (binding.field() != null) {
                 try {
                     // The field is volatile by contract (enforced at startup by the
