@@ -4,6 +4,8 @@ import com.mymarz.autoconfigure.MarzProperties;
 import com.mymarz.core.FieldBinding;
 import com.mymarz.core.MarzRegistry;
 import com.mymarz.core.Redaction;
+import com.mymarz.core.SettingState;
+import com.mymarz.core.SourceIds;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -20,6 +22,11 @@ import java.util.concurrent.*;
  * interval with current volatile field values.</p>
  *
  * <p>Per ADR-004: sensitive values are masked in both payloads.</p>
+ *
+ * <p>If the fields of a setting do not hold one common value, no value is reported for it. Instead,
+ * {@code agreement} says {@code MIXED} or {@code UNKNOWN}, see {@link SettingState.Agreement}: in the entry of the
+ * setting in REGISTER, and in a map by key in HEARTBEAT. Without such fields, {@code agreement} is absent.
+ * A sensitive setting always has the mask as its value, so only {@code agreement} tells its state.</p>
  *
  * @since 1.0.0
  */
@@ -90,18 +97,23 @@ public class RegistrationHandler implements PlatformMessageHandler {
 
         // Collect all field bindings
         List<Map<String, Object>> fields = new ArrayList<>();
-        registry.getSettingSnapshots().forEach((id, state) -> {
-            // Report the source as declared; the platform groups settings by it.
+        registry.getSettingStates().forEach((id, state) -> {
+            // Report the source as declared; the platform groups settings by it. If the fields declare it
+            // differently, report the platform source, because it lets the platform change the setting.
             String declaredSource = registry.getBindings(id.key()).stream()
                     .filter(b -> b.sourceId().equals(id.sourceId()))
-                    .map(FieldBinding::sourceUri).findFirst().orElse(id.sourceId());
+                    .map(FieldBinding::sourceUri)
+                    .min(Comparator.comparing((String uri) -> !SourceIds.isPlatform(uri))
+                            .thenComparing(Comparator.naturalOrder()))
+                    .orElse(id.sourceId());
             Map<String, Object> fieldInfo = new LinkedHashMap<>();
             fieldInfo.put("key", id.key());
-            fieldInfo.put("type", state.type());
-            fieldInfo.put("currentValue", maskIfSensitive(state.value(), state.sensitive()));
+            fieldInfo.put("type", state.types().get(0));
+            if (hasReportableValue(state)) fieldInfo.put("currentValue", reportedValue(state));
             fieldInfo.put("sourceUri", Redaction.uri(declaredSource));
             fieldInfo.put("sensitive", state.sensitive());
             fieldInfo.put("bindingCount", state.bindingCount());
+            if (!state.isAgreed()) fieldInfo.put("agreement", state.agreement().name());
             fields.add(fieldInfo);
         });
         payload.put("fields", fields);
@@ -133,7 +145,7 @@ public class RegistrationHandler implements PlatformMessageHandler {
         });
 
         heartbeatScheduler.scheduleAtFixedRate(
-                this::sendHeartbeat,
+                this::tryHeartbeat,
                 intervalMs,
                 intervalMs,
                 TimeUnit.MILLISECONDS
@@ -156,6 +168,15 @@ public class RegistrationHandler implements PlatformMessageHandler {
         }
     }
 
+    /** An exception would end the schedule. It can come from the application, whose values are turned into text. */
+    private void tryHeartbeat() {
+        try {
+            sendHeartbeat();
+        } catch (RuntimeException e) {
+            log.warn("Failed to send HEARTBEAT: {}", Redaction.cause(e));
+        }
+    }
+
     void sendHeartbeat() {
         if (!agent.isConnected()) return;
 
@@ -167,11 +188,13 @@ public class RegistrationHandler implements PlatformMessageHandler {
         // Current values by key. A key bound to several sources has no single value and
         // is reported per source in REGISTER only.
         Map<String, Object> values = new LinkedHashMap<>();
-        var snapshot = registry.getStateSnapshot();
-        snapshot.forEach((key, state) -> {
-            values.put(key, maskIfSensitive(state.value(), state.sensitive()));
+        Map<String, Object> notAgreed = new LinkedHashMap<>();
+        registry.getSettingStatesByKey().forEach((key, state) -> {
+            if (hasReportableValue(state)) values.put(key, reportedValue(state));
+            if (!state.isAgreed()) notAgreed.put(key, state.agreement().name());
         });
         payload.put("values", values);
+        if (!notAgreed.isEmpty()) payload.put("agreement", notAgreed);
 
         String json = toJson(payload);
         boolean sent = agent.send(json);
@@ -185,8 +208,13 @@ public class RegistrationHandler implements PlatformMessageHandler {
     // HELPERS
     // ═══════════════════════════════════════════════════════════════════
 
-    private Object maskIfSensitive(Object value, boolean sensitive) {
-        return sensitive ? MASKED : value;
+    /** @return whether a message can show a value; the mask of a sensitive setting stands for any value */
+    private static boolean hasReportableValue(SettingState state) {
+        return state.sensitive() || state.isAgreed();
+    }
+
+    private static Object reportedValue(SettingState state) {
+        return state.sensitive() ? MASKED : state.value();
     }
 
     private String generateInstanceId() {

@@ -328,6 +328,22 @@ marz:
 
 While connected, the agent sends the host name and IP address, the application name, the source locations, and the current values of settings that are not marked `sensitive`. The platform can change only fields declared with a platform source, unless you set `override-local-sources: true`. A platform message changes only beans that existed when it arrived, for all of its keys. A bean created while the message is applied gets the next change.
 
+#### Settings whose fields disagree
+
+Fields that share a source and key can hold different values, for example when one of them rejected a value outside its [permitted range](#permitted-range). Such a setting has no single value, so neither message reports one:
+
+| Fields of the setting | `REGISTER`, in the entry of the setting | `HEARTBEAT` |
+|-----------------------|-----------------------------------------|-------------|
+| Hold the same value (which can be `null`) | `currentValue` | The key is in `values` |
+| Hold different values | No `currentValue`, but `"agreement": "MIXED"` | The key is not in `values`, but in `agreement`: `{"rate.limit": "MIXED"}` |
+| Cannot be compared, for example text and a number | The same, with `UNKNOWN` | The same, with `UNKNOWN` |
+| Any of these, if the setting is `sensitive` | `currentValue` is `***`, and `agreement` as above | `values` contains `***`, and `agreement` as above |
+| Read the key from more than one source | One entry for each source | The key is not in the message |
+
+A receiver that keeps the last value of a key must drop it when `agreement` names the key. The next message without the key in `agreement` has the new common value. `agreement` is absent when it has nothing to report, so an application whose fields agree sends the same messages as before.
+
+In Java, `MarzRegistry.getSettingStates()` returns the same information. `getSettingSnapshots()` and `getStateSnapshot()` leave out settings without a common value.
+
 ## Thread Safety
 
 Your code reads a `volatile` field, without locks. Writes come from background threads: each source processes its changes one at a time, and competing writes to one field are serialized with a lock, so the field, the event and the reported state agree. There is no transaction across fields.
