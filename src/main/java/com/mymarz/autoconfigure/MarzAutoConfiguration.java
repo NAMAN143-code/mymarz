@@ -52,7 +52,7 @@ public class MarzAutoConfiguration {
                                                       SourceStrategyResolver strategyResolver,
                                                       MarzProperties properties) {
         return new ConfigSourceResolver(parser, registry, strategyResolver,
-                properties.getDefaultSource(), properties.getSafetyNetIntervalMs());
+                properties.getDefaultSource(), properties.getSafetyNetIntervalMs(), properties.getHttp().toOptions());
     }
 
     @Bean @ConditionalOnMissingBean

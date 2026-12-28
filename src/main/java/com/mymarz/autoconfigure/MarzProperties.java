@@ -1,5 +1,6 @@
 package com.mymarz.autoconfigure;
 
+import com.mymarz.source.HttpSourceOptions;
 import org.springframework.boot.context.properties.ConfigurationProperties;
 
 /**
@@ -12,6 +13,10 @@ import org.springframework.boot.context.properties.ConfigurationProperties;
  *   safety-net-interval-ms: 60000
  *   default-source: file:///etc/myapp/config.yml
  *   write-back-enabled: false
+ *   http:
+ *     max-response-bytes: 1048576
+ *     https-only: false
+ *     allow-loopback-http: false
  *   platform:
  *     api-key: marz_sk_xxxxx
  *     endpoint: wss://api.mymarz.com/agent
@@ -50,6 +55,9 @@ public class MarzProperties {
      */
     private boolean writeBackEnabled = false;
 
+    /** Limits for HTTP(S) config sources. */
+    private Http http = new Http();
+
     /** Platform connection configuration. */
     private Platform platform = new Platform();
 
@@ -84,11 +92,73 @@ public class MarzProperties {
     /** @param writeBackEnabled {@code true} to let MARZ change local config files */
     public void setWriteBackEnabled(boolean writeBackEnabled) { this.writeBackEnabled = writeBackEnabled; }
 
+    /** @return limits for HTTP(S) config sources */
+    public Http getHttp() { return http; }
+
+    /** @param http limits for HTTP(S) config sources */
+    public void setHttp(Http http) { this.http = http; }
+
     /** @return platform connection configuration */
     public Platform getPlatform() { return platform; }
 
     /** @param platform platform connection configuration */
     public void setPlatform(Platform platform) { this.platform = platform; }
+
+    // ═══════════════════════════════════════════════════════════════════
+    // HTTP SOURCES
+    // ═══════════════════════════════════════════════════════════════════
+
+    /** Limits for HTTP(S) config sources. They do not apply to the platform connection. */
+    public static class Http {
+
+        /**
+         * The size of the largest response that is accepted, in bytes. A larger one is
+         * handled like a failed request. Default: 1048576 (1 MiB).
+         */
+        private int maxResponseBytes = HttpSourceOptions.DEFAULT_MAX_RESPONSE_BYTES;
+
+        /**
+         * Whether to refuse plain HTTP. A field or default source with an {@code http://}
+         * URL then stops the startup, before any request is sent.
+         */
+        private boolean httpsOnly = false;
+
+        /**
+         * Whether to accept plain HTTP to {@code localhost} and loopback addresses although
+         * {@code https-only} is set. Meant for development.
+         */
+        private boolean allowLoopbackHttp = false;
+
+        /** @return the size of the largest accepted response, in bytes */
+        public int getMaxResponseBytes() { return maxResponseBytes; }
+
+        /**
+         * @param maxResponseBytes the size of the largest accepted response, in bytes
+         * @throws IllegalArgumentException if it is not positive
+         */
+        public void setMaxResponseBytes(int maxResponseBytes) {
+            if (maxResponseBytes <= 0) {
+                throw new IllegalArgumentException("marz.http.max-response-bytes must be greater than 0");
+            }
+            this.maxResponseBytes = maxResponseBytes;
+        }
+
+        /** @return whether plain HTTP is refused */
+        public boolean isHttpsOnly() { return httpsOnly; }
+
+        /** @param httpsOnly {@code true} to refuse plain HTTP */
+        public void setHttpsOnly(boolean httpsOnly) { this.httpsOnly = httpsOnly; }
+
+        /** @return whether plain HTTP to this machine is accepted in any case */
+        public boolean isAllowLoopbackHttp() { return allowLoopbackHttp; }
+
+        /** @param allowLoopbackHttp {@code true} to accept plain HTTP to this machine in any case */
+        public void setAllowLoopbackHttp(boolean allowLoopbackHttp) { this.allowLoopbackHttp = allowLoopbackHttp; }
+
+        HttpSourceOptions toOptions() {
+            return new HttpSourceOptions(maxResponseBytes, httpsOnly, allowLoopbackHttp);
+        }
+    }
 
     // ═══════════════════════════════════════════════════════════════════
     // PLATFORM NESTED CONFIG (KAN-48)

@@ -115,6 +115,7 @@ We have not published benchmarks yet. Measure with your own file sizes and platf
 | The source is… | What happens |
 |----------------|--------------|
 | Missing, unreadable, or an HTTP error | Every field keeps its value. MARZ keeps retrying. |
+| An HTTP response that is [too large or too slow](#http-sources) | The same. The part that arrived is not used. |
 | Malformed, followed by extra content, or its root is not a map (an explicit `null` included) | Every field keeps its value. The log names the position of the error, not the content. |
 | An HTML or XML page from an HTTP source | Every field keeps its value, even if the status is 200. Proxies and login pages can answer in place of the config server. |
 | Blank, after it had settings | Every field keeps its value, because a blank file is usually one that is still being written. |
@@ -313,6 +314,23 @@ marz:
   safety-net-interval-ms: 60000    # How often HTTP sources are polled (file sources ignore it)
   write-back-enabled: false        # Let MARZ change your config files (default: false)
 ```
+
+### HTTP sources
+
+```yaml
+marz:
+  http:
+    max-response-bytes: 1048576      # Largest accepted response (default: 1 MiB)
+    https-only: false                # Refuse http:// sources (default: false; recommended in production: true)
+    allow-loopback-http: false       # With https-only, still accept http:// to localhost, for development
+```
+
+- **Size.** The limit counts the bytes of the body as they arrive, and applies to the first load and to every poll. A response over the limit is handled like a failed request: the transfer is closed, nothing of it is used, and every field keeps its value. At startup, the fields take their defaults. **If a document is larger than 1 MiB, set `max-response-bytes` before you upgrade.** For YAML there is also the parser's own limit of 3,145,728 characters.
+- **Time.** A response must be complete within 10 seconds, from connecting to the last byte. This is not configurable.
+- **Transport.** By default, `http://` sources work as before. With `https-only: true`, a field or `marz.default-source` with an `http://` URL stops the startup with an `InsecureSourceException`, before any request is sent. An HTTPS source that is only offline does not stop it. `allow-loopback-http` accepts `localhost`, `127.0.0.0/8` and `[::1]`, but no other name that leads to this machine.
+- Redirects are not followed, and certificates and host names are checked as usual in Java.
+
+These settings do not apply to the platform connection.
 
 ### Platform connection (experimental)
 

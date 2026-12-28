@@ -8,7 +8,6 @@ import org.slf4j.LoggerFactory;
 
 import java.io.IOException;
 import java.net.URI;
-import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.time.Duration;
@@ -24,6 +23,9 @@ import java.util.regex.Pattern;
  * Circuit breaker with {@code nextRetryTime} timestamp pattern for
  * clean exponential backoff.</p>
  *
+ * <p>Every response, also the first one, has a size limit and has to be complete within 10 seconds. One that
+ * is not is treated like a failed request: nothing of it is used. Redirects are not followed.</p>
+ *
  * @since 1.0.0
  */
 public class HttpConfigSource implements ConfigSource {
@@ -33,6 +35,7 @@ public class HttpConfigSource implements ConfigSource {
     public static final long DEFAULT_POLL_INTERVAL_SECONDS = 5;
     static final int MAX_CONSECUTIVE_FAILURES = 5;
     static final long MAX_BACKOFF_MS = 60_000L;
+    /** For a whole response, from connecting to the last byte. */
     static final Duration HTTP_TIMEOUT = Duration.ofSeconds(10);
 
     /**
@@ -48,7 +51,7 @@ public class HttpConfigSource implements ConfigSource {
     private final ConfigFormatParser parser;
     private final MarzRegistry registry;
     private final long httpPollIntervalSeconds;
-    private final HttpClient httpClient;
+    private final BoundedHttpReader reader;
 
     private volatile Map<String, String> cachedState = Map.of();
     /** Keys that failed to apply in the last batch. Another field may have accepted the same value. */
@@ -60,15 +63,35 @@ public class HttpConfigSource implements ConfigSource {
 
     private ScheduledExecutorService scheduler;
 
+    /** Create a source with {@link HttpSourceOptions#DEFAULTS}. */
     public HttpConfigSource(String uri, ConfigFormatParser parser,
                             MarzRegistry registry, long httpPollIntervalSeconds) {
+        this(uri, parser, registry, httpPollIntervalSeconds, HttpSourceOptions.DEFAULTS);
+    }
+
+    /**
+     * Create a source and load it for the first time. If it cannot be loaded, the source has no settings yet.
+     *
+     * @param options limits for every request, including the first one
+     * @throws InsecureSourceException if the options do not permit the URI; no request is sent
+     * @since 0.1.3
+     */
+    public HttpConfigSource(String uri, ConfigFormatParser parser, MarzRegistry registry,
+                            long httpPollIntervalSeconds, HttpSourceOptions options) {
+        this(uri, parser, registry, httpPollIntervalSeconds, options, HTTP_TIMEOUT);
+    }
+
+    /** @param timeout the time in which a response has to be complete */
+    HttpConfigSource(String uri, ConfigFormatParser parser, MarzRegistry registry,
+                     long httpPollIntervalSeconds, HttpSourceOptions options, Duration timeout) {
         this.uri = uri;
         this.displayUri = Redaction.uri(uri);
         this.parser = parser;
         this.registry = registry;
         this.httpPollIntervalSeconds = httpPollIntervalSeconds > 0 ? httpPollIntervalSeconds : DEFAULT_POLL_INTERVAL_SECONDS;
         this.endpoint = URI.create(uri);
-        this.httpClient = HttpClient.newBuilder().connectTimeout(HTTP_TIMEOUT).build();
+        options.check(endpoint);
+        this.reader = new BoundedHttpReader(options.maxResponseBytes(), timeout);
         initialLoad();
         log.info("HttpConfigSource created: {} ({} keys, poll every {}s)",
                 displayUri, cachedState.size(), this.httpPollIntervalSeconds);
@@ -83,6 +106,7 @@ public class HttpConfigSource implements ConfigSource {
     public void start() {
         if (running) return;
         running = true;
+        reader.resume();
         scheduler = Executors.newSingleThreadScheduledExecutor(r -> {
             Thread t = new Thread(r, "marz-http-poll-" + endpoint.getHost());
             t.setDaemon(true);
@@ -97,6 +121,7 @@ public class HttpConfigSource implements ConfigSource {
         running = false;
         if (scheduler != null && !scheduler.isShutdown()) {
             scheduler.shutdown();
+            reader.stop(); // a response can take longer than the wait below
             try {
                 if (!scheduler.awaitTermination(2, TimeUnit.SECONDS)) scheduler.shutdownNow();
             } catch (InterruptedException e) {
@@ -120,10 +145,10 @@ public class HttpConfigSource implements ConfigSource {
         }
 
         try {
-            HttpRequest.Builder rb = HttpRequest.newBuilder().uri(endpoint).timeout(HTTP_TIMEOUT).GET();
+            HttpRequest.Builder rb = HttpRequest.newBuilder().uri(endpoint).GET();
             if (lastEtag != null) rb.header("If-None-Match", lastEtag);
 
-            HttpResponse<String> response = httpClient.send(rb.build(), HttpResponse.BodyHandlers.ofString());
+            HttpResponse<String> response = reader.send(rb);
             int status = response.statusCode();
 
             if (status == 304) { resetFailures(); return; }
@@ -155,7 +180,7 @@ public class HttpConfigSource implements ConfigSource {
 
             recordFailure();
             log.warn("HTTP {} from {} (failure #{}/{})", status, displayUri, consecutiveFailures, MAX_CONSECUTIVE_FAILURES);
-        } catch (ConfigParseException e) {
+        } catch (ConfigParseException | BoundedHttpReader.ResponseTooLargeException e) {
             // The settings and the ETag both stay at the last accepted response.
             recordFailure();
             log.warn("Response from {} was not accepted: {}. Keeping the last accepted settings (failure #{}/{})",
@@ -165,6 +190,8 @@ public class HttpConfigSource implements ConfigSource {
             log.warn("HTTP error polling {}: {} (failure #{}/{})", displayUri, Redaction.cause(e), consecutiveFailures, MAX_CONSECUTIVE_FAILURES);
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
+        } catch (CancellationException e) {
+            log.debug("Polling of {} was stopped during a request", displayUri);
         } catch (Exception e) {
             recordFailure();
             log.error("Unexpected error polling {}: {}", displayUri, Redaction.cause(e));
@@ -213,15 +240,16 @@ public class HttpConfigSource implements ConfigSource {
 
     private void initialLoad() {
         try {
-            HttpResponse<String> response = httpClient.send(
-                    HttpRequest.newBuilder().uri(endpoint).timeout(HTTP_TIMEOUT).GET().build(),
-                    HttpResponse.BodyHandlers.ofString());
+            HttpResponse<String> response = reader.send(HttpRequest.newBuilder().uri(endpoint).GET());
             if (response.statusCode() == 200) {
                 cachedState = parseBody(response.body());
                 lastEtag = etagOf(response);
             }
-        } catch (ConfigParseException e) {
+        } catch (ConfigParseException | BoundedHttpReader.ResponseTooLargeException e) {
             log.warn("HttpConfigSource initial load of {} was not accepted: {}", displayUri, e.getMessage());
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            log.warn("HttpConfigSource initial load of {} was interrupted", displayUri);
         } catch (Exception e) {
             log.warn("HttpConfigSource initial load failed for {}: {}", displayUri, Redaction.cause(e));
         }

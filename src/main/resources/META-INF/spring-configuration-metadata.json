@@ -6,6 +6,11 @@
       "sourceType": "com.mymarz.autoconfigure.MarzProperties"
     },
     {
+      "name": "marz.http",
+      "type": "com.mymarz.autoconfigure.MarzProperties$Http",
+      "sourceType": "com.mymarz.autoconfigure.MarzProperties"
+    },
+    {
       "name": "marz.platform",
       "type": "com.mymarz.autoconfigure.MarzProperties$Platform",
       "sourceType": "com.mymarz.autoconfigure.MarzProperties"
@@ -33,6 +38,24 @@
       "name": "marz.write-back-enabled",
       "type": "java.lang.Boolean",
       "description": "Allow MARZ to change local config files: add missing keys with their declared default at startup and save values accepted from the platform. Sensitive settings are never written.",
+      "defaultValue": false
+    },
+    {
+      "name": "marz.http.max-response-bytes",
+      "type": "java.lang.Integer",
+      "description": "Size of the largest response that is accepted from an HTTP source, in bytes. Must be greater than 0. A larger response is handled like a failed request.",
+      "defaultValue": 1048576
+    },
+    {
+      "name": "marz.http.https-only",
+      "type": "java.lang.Boolean",
+      "description": "Refuse HTTP sources without TLS. A field or default source with an http URL then stops the startup.",
+      "defaultValue": false
+    },
+    {
+      "name": "marz.http.allow-loopback-http",
+      "type": "java.lang.Boolean",
+      "description": "With https-only, still accept plain HTTP to localhost and loopback addresses. Meant for development.",
       "defaultValue": false
     },
     {

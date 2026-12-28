@@ -4,6 +4,7 @@ import com.mymarz.source.ConfigFormatParser;
 import com.mymarz.source.ConfigParseException;
 import com.mymarz.source.FileConfigSource;
 import com.mymarz.source.HttpConfigSource;
+import com.mymarz.source.HttpSourceOptions;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -35,24 +36,41 @@ public class ConfigSourceResolver {
     private final SourceStrategyResolver strategyResolver;
     private final String defaultSource;
     private final long safetyNetIntervalMs;
+    private final HttpSourceOptions httpOptions;
 
     /** Sources by identity, so that two spellings of one file share a watcher. */
     private final Map<String, ConfigSource> sources = new ConcurrentHashMap<>();
 
+    /** Create a resolver whose HTTP sources use {@link HttpSourceOptions#DEFAULTS}. */
     public ConfigSourceResolver(ConfigFormatParser parser, MarzRegistry registry,
                                  SourceStrategyResolver strategyResolver,
                                  String defaultSource, long safetyNetIntervalMs) {
+        this(parser, registry, strategyResolver, defaultSource, safetyNetIntervalMs, HttpSourceOptions.DEFAULTS);
+    }
+
+    /**
+     * @param defaultSource       the source of fields that name none, or null
+     * @param safetyNetIntervalMs how often HTTP sources are polled
+     * @param httpOptions         limits for HTTP sources
+     * @since 0.1.3
+     */
+    public ConfigSourceResolver(ConfigFormatParser parser, MarzRegistry registry,
+                                 SourceStrategyResolver strategyResolver,
+                                 String defaultSource, long safetyNetIntervalMs, HttpSourceOptions httpOptions) {
         this.parser = parser;
         this.registry = registry;
         this.strategyResolver = strategyResolver;
         this.defaultSource = defaultSource;
         this.safetyNetIntervalMs = Math.max(500L, safetyNetIntervalMs);
+        this.httpOptions = httpOptions;
     }
 
     /**
      * Resolve or create a ConfigSource for the given URI.
      * If the URI is {@code platform://marz} and a defaultSource is configured,
      * the defaultSource is used instead.
+     *
+     * @throws com.mymarz.source.InsecureSourceException if it is an HTTP source that the options do not permit
      */
     public ConfigSource resolve(String sourceUri) {
         if (sourceUri == null || sourceUri.isEmpty()) return null;
@@ -167,7 +185,7 @@ public class ConfigSourceResolver {
 
     private ConfigSource createHttpSource(String uri) {
         long httpPollSeconds = safetyNetIntervalMs / 1000;
-        return new HttpConfigSource(uri, parser, registry, Math.max(1, httpPollSeconds));
+        return new HttpConfigSource(uri, parser, registry, Math.max(1, httpPollSeconds), httpOptions);
     }
 
     /**
