@@ -107,6 +107,7 @@ public class ConfigSourceResolver {
         }
     }
 
+    /** @return the sources created so far (unmodifiable) */
     public Collection<ConfigSource> getAllSources() {
         return Collections.unmodifiableCollection(sources.values());
     }

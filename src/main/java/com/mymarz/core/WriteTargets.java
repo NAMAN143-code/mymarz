@@ -35,6 +35,11 @@ public final class WriteTargets {
     /** Prepares an update of the config file with the given keys and raw values, without writing to disk. */
     @FunctionalInterface
     public interface Preparation {
+        /**
+         * @param values the keys and raw values to write
+         * @return the update, which has not changed anything yet
+         * @throws IOException if the file cannot be read, or updated without loss
+         */
         ConfigFileWriter.Update prepare(Map<String, String> values) throws IOException;
     }
 

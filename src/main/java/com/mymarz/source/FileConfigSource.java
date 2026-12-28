@@ -174,6 +174,7 @@ public class FileConfigSource implements ConfigSource {
         return running;
     }
 
+    /** @return how this source notices changes */
     public SourceStrategyResolver.Strategy getStrategy() {
         return strategy;
     }
