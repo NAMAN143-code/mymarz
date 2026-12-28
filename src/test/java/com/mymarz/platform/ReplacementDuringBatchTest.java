@@ -4,6 +4,7 @@ import com.mymarz.annotation.Marz;
 import com.mymarz.autoconfigure.MarzAutoConfiguration;
 import com.mymarz.core.MarzEvent;
 import com.mymarz.core.MarzRegistry;
+import com.mymarz.type.TypeCoercer;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.extension.ExtendWith;
 import org.junit.jupiter.api.io.TempDir;
@@ -22,12 +23,14 @@ import java.nio.file.Path;
 import java.util.HexFormat;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.TimeUnit;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.awaitility.Awaitility.await;
 
-/** Spring beans that are replaced by a listener while the platform's batch is being applied. */
+/** Spring beans that are replaced while a batch from the platform is being processed. */
 @ExtendWith(OutputCaptureExtension.class)
 class ReplacementDuringBatchTest {
 
@@ -49,16 +52,50 @@ class ReplacementDuringBatchTest {
 
     private final List<MarzEvent> tokenEvents = new CopyOnWriteArrayList<>();
 
-    @ParameterizedTest(name = "token first: {0}, write-back: {1}, one original bean stays: {2}")
-    @CsvSource({"false,false,false", "false,true,false", "true,false,false", "true,true,false",
-            "false,false,true", "false,true,true", "true,false,true", "true,true,true"})
+    enum Moment {
+        /** Another thread, before any change is applied. */
+        AFTER_ACCEPTANCE,
+        /** The listener of the flag, in the middle of the batch. */
+        IN_LISTENER
+    }
+
+    @ParameterizedTest(name = "{0}, token first: {1}, write-back: {2}, one original bean stays: {3}")
+    @CsvSource({
+            "IN_LISTENER,false,false,false", "IN_LISTENER,false,true,false",
+            "IN_LISTENER,true,false,false", "IN_LISTENER,true,true,false",
+            "IN_LISTENER,false,false,true", "IN_LISTENER,false,true,true",
+            "IN_LISTENER,true,false,true", "IN_LISTENER,true,true,true",
+            "AFTER_ACCEPTANCE,false,false,false", "AFTER_ACCEPTANCE,false,true,false",
+            "AFTER_ACCEPTANCE,true,false,false", "AFTER_ACCEPTANCE,true,true,false",
+            "AFTER_ACCEPTANCE,false,false,true", "AFTER_ACCEPTANCE,false,true,true",
+            "AFTER_ACCEPTANCE,true,false,true", "AFTER_ACCEPTANCE,true,true,true"})
     @DisplayName("a batch reaches only the beans that existed when it arrived; the next change reaches the new one")
-    void replacedByListener(boolean tokenFirst, boolean writeBack, boolean keepOne, @TempDir Path dir,
-                            CapturedOutput output) throws Exception {
+    void replaced(Moment moment, boolean tokenFirst, boolean writeBack, boolean keepOne, @TempDir Path dir,
+                  CapturedOutput output) throws Exception {
         Path file = Files.writeString(dir.resolve("config.yml"), "keep: 1\n");
         try (var context = new AnnotationConfigApplicationContext()) {
             context.getEnvironment().getPropertySources().addFirst(new MapPropertySource("test", Map.of(
                     "marz.default-source", "file://" + file, "marz.write-back-enabled", String.valueOf(writeBack))));
+            Runnable replace = () -> {
+                context.getDefaultListableBeanFactory().destroySingleton("sensitive");
+                if (!keepOne) {
+                    context.getDefaultListableBeanFactory().destroySingleton("ordinary");
+                    assertThat(context.getBean(MarzRegistry.class).getBindings("token")).isEmpty();
+                }
+                context.getBean("replacement");
+            };
+            if (moment == Moment.AFTER_ACCEPTANCE) {
+                context.registerBean(MarzRegistry.class, () -> new MarzRegistry(context, new TypeCoercer()) {
+                    @Override
+                    public List<PlatformChange> acceptPlatformChanges(Map<String, String> changes, boolean override) {
+                        List<PlatformChange> accepted = super.acceptPlatformChanges(changes, override);
+                        if (changes.containsKey("flag")) {
+                            CompletableFuture.runAsync(replace).orTimeout(10, TimeUnit.SECONDS).join();
+                        }
+                        return accepted;
+                    }
+                });
+            }
             context.register(MarzAutoConfiguration.class);
             context.registerBean("flag", Flag.class);
             context.registerBean("sensitive", SensitiveToken.class);
@@ -71,13 +108,7 @@ class ReplacementDuringBatchTest {
             context.addApplicationListener(event -> {
                 if (!(event instanceof MarzEvent change)) return;
                 if (change.getKey().equals("token")) tokenEvents.add(change);
-                if (!change.getKey().equals("flag")) return;
-                context.getDefaultListableBeanFactory().destroySingleton("sensitive");
-                if (!keepOne) {
-                    context.getDefaultListableBeanFactory().destroySingleton("ordinary");
-                    assertThat(registry.getBindings("token")).isEmpty();
-                }
-                context.getBean("replacement");
+                if (change.getKey().equals("flag") && moment == Moment.IN_LISTENER) replace.run();
             });
             var handler = new ConfigUpdateHandler(registry, null, API_KEY, "local", false, writeBack);
 
@@ -89,11 +120,12 @@ class ReplacementDuringBatchTest {
             Token replacement = context.getBean("replacement", Token.class);
             assertThat(context.getBean(Flag.class).flag).isTrue();
             assertThat(replacement.token).isEqualTo("initial");
-            assertThat(ordinary.token).isEqualTo(tokenFirst || keepOne ? VALUE : "initial");
+            boolean beforeReplacement = tokenFirst && moment == Moment.IN_LISTENER;
+            assertThat(ordinary.token).isEqualTo(beforeReplacement || keepOne ? VALUE : "initial");
             // Nothing holds the value when all beans were gone before its turn, so it is not acknowledged.
-            if (tokenFirst || keepOne) assertThat(response).doesNotContain("NACK");
+            if (beforeReplacement || keepOne) assertThat(response).doesNotContain("NACK");
             else assertThat(response).contains("CONFIG_ACK", "\"reason\":\"KEY_NOT_FOUND\"");
-            assertThat(tokenEvents).hasSize(tokenFirst ? 2 : keepOne ? 1 : 0).allSatisfy(event -> {
+            assertThat(tokenEvents).hasSize(beforeReplacement ? 2 : keepOne ? 1 : 0).allSatisfy(event -> {
                 assertThat(event.getSource()).isNotSameAs(replacement);
                 assertThat(event.getNewValue()).isEqualTo("***");
                 assertThat(event.toString()).doesNotContain(VALUE);

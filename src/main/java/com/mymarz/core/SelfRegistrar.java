@@ -140,25 +140,37 @@ public class SelfRegistrar {
             return;
         }
 
-        Map<String, String> defaults = new LinkedHashMap<>();
         Set<String> conflicts = new TreeSet<>();
+        int added;
+        MarzRegistry bindings = registry;
+        if (bindings == null) {
+            added = writer.writeMissing(filePath, writableNow(filePath, keys, conflicts));
+        } else {
+            added = WriteTargets.save(bindings, keys.stream().map(MissingKey::key).collect(Collectors.toSet()),
+                    () -> writableNow(filePath, keys, conflicts), values -> writer.prepareMissing(filePath, values));
+        }
+        if (added > 0) {
+            log.info("Self-registration: wrote {} missing key(s) to '{}'", added, filePath);
+        }
+    }
+
+    /** @param conflicts receives the keys that are left out because of different defaults; logged when first found */
+    private Map<String, String> writableNow(Path filePath, List<MissingKey> keys, Set<String> conflicts) {
+        Map<String, String> defaults = new LinkedHashMap<>();
+        Set<String> found = new TreeSet<>();
         for (MissingKey mk : keys) {
             // The owner is checked last: all fields can be replaced after the check for sensitive ones.
             if (!isBound(mk) || isSensitive(mk.key(), filePath) || mk.isAbandoned()) continue;
             String other = defaults.putIfAbsent(mk.key(), mk.defaultValue());
-            if (other != null && !other.equals(mk.defaultValue())) conflicts.add(mk.key());
+            if (other != null && !other.equals(mk.defaultValue())) found.add(mk.key());
         }
-        if (!conflicts.isEmpty()) {
+        defaults.keySet().removeAll(found);
+        if (conflicts.addAll(found)) {
             // Saving one of them would change the other fields at the next start.
             log.warn("Self-registration: fields bound to '{}' have different defaults for {}. "
-                    + "These settings are not written.", filePath, conflicts);
-            defaults.keySet().removeAll(conflicts);
+                    + "These settings are not written.", filePath, found);
         }
-        if (defaults.isEmpty()) return;
-        int added = writer.writeMissing(filePath, defaults);
-        if (added > 0) {
-            log.info("Self-registration: wrote {} missing key(s) to '{}'", added, filePath);
-        }
+        return defaults;
     }
 
     /** A setting whose fields are all gone is not written: whether one of them was sensitive is no longer known. */
