@@ -1,21 +1,30 @@
 package com.mymarz.core;
 
+import com.mymarz.source.ConfigFileWriter;
 import com.mymarz.type.TypeCoercer;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.RepeatedTest;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
+import org.junit.jupiter.api.io.TempDir;
 
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.awaitility.Awaitility.await;
+import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.spy;
 
 /** Registrations that change on one thread while another one uses them. */
 @Timeout(30)
@@ -110,5 +119,32 @@ class RegistrationLockTest {
         writing.get(5, TimeUnit.SECONDS);
         assertThat(removing.get(5, TimeUnit.SECONDS)).isEqualTo(1);
         assertThat(registry.getBindings("slow")).isEmpty();
+    }
+
+    @Test
+    @DisplayName("a field that is registered during a write to a config file waits until the file is replaced")
+    void registrationWaitsForTheFile(@TempDir Path dir) throws Exception {
+        var registry = new MarzRegistry(event -> {}, new TypeCoercer());
+        Path file = Files.writeString(dir.resolve("config.yml"), "keep: 1\n");
+        var sensitive = new FieldBinding(new Object(), "Bean", "token", null, new AtomicReference<>("old"),
+                String.class, "token", "file://" + file, true);
+        Thread registration = new Thread(() -> registry.register("token", sensitive));
+
+        int saved = WriteTargets.save(registry, Set.of("token"), () -> new HashMap<>(Map.of("token", "new")), values -> {
+            ConfigFileWriter.Update update = spy(new ConfigFileWriter().prepare(file, values));
+            doAnswer(commit -> {
+                registration.start();
+                await().until(() -> registration.getState() == Thread.State.BLOCKED);
+                commit.callRealMethod();
+                assertThat(file).content().contains("token: new");
+                assertThat(registry.getBindings("token")).isEmpty();
+                return null;
+            }).when(update).commit();
+            return update;
+        });
+
+        registration.join(10_000);
+        assertThat(saved).isEqualTo(1);
+        assertThat(WriteTargets.isSensitive(registry, "token", file)).isTrue();
     }
 }

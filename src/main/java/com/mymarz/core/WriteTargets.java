@@ -16,6 +16,7 @@ import java.util.function.Supplier;
 
 /**
  * Decides what may be written back to a config file, and keeps to that until the file is replaced.
+ * A value that may not be saved does not reach the disk at all, not even in a temporary file.
  *
  * <p>Two paths can lead to the same file, also when that file does not exist yet. Unlike
  * {@link SourceIds}, which identifies what is watched, this follows links, because a write
@@ -30,18 +31,18 @@ public final class WriteTargets {
 
     private WriteTargets() {}
 
-    /** Prepares an update of the config file with the given keys and raw values. */
+    /** Prepares an update of the config file with the given keys and raw values, without writing to disk. */
     @FunctionalInterface
     public interface Preparation {
         ConfigFileWriter.Update prepare(Map<String, String> values) throws IOException;
     }
 
     /**
-     * Save settings to a config file, but only values that may still be saved when the file is replaced.
+     * Save settings to a config file, but only values that may still be saved when they are written.
      *
      * <p>If a field of one of these settings is registered or removed after the values were chosen, the
-     * update is discarded, and they are chosen again. So a setting that has become sensitive, or whose
-     * field has been replaced, does not reach the file, and the other settings do.</p>
+     * update is discarded before anything is written, and they are chosen again. So a setting that has
+     * become sensitive, or whose field has been replaced, does not reach the disk, and the other settings do.</p>
      *
      * @param registry the fields that decide what may be saved
      * @param keys     the config keys that may be among the values
@@ -61,11 +62,10 @@ public final class WriteTargets {
             values.keySet().removeAll(unsettled);
             if (values.isEmpty()) return 0;
             versions.keySet().retainAll(values.keySet());
-            try (ConfigFileWriter.Update prepared = update.prepare(values)) {
-                Set<String> changed = registry.commitIfUnchanged(versions, prepared);
-                if (changed.isEmpty()) return prepared.size();
-                if (attempt >= MAX_ATTEMPTS) unsettled.addAll(changed);
-            }
+            ConfigFileWriter.Update prepared = update.prepare(values);
+            Set<String> changed = registry.commitIfUnchanged(versions, prepared);
+            if (changed.isEmpty()) return prepared.size();
+            if (attempt >= MAX_ATTEMPTS) unsettled.addAll(changed);
         }
     }
 
