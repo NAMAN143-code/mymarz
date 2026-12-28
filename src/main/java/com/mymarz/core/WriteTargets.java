@@ -6,6 +6,7 @@ import org.springframework.util.FileSystemUtils;
 
 import java.io.IOException;
 import java.nio.file.Files;
+import java.nio.file.InvalidPathException;
 import java.nio.file.Path;
 import java.text.Normalizer;
 import java.util.HashSet;
@@ -81,8 +82,18 @@ public final class WriteTargets {
 
     /** @return whether any of these sources, given by their canonical identity, is this file */
     public static boolean isAnyFile(Set<String> sourceIds, Path file) {
-        return sourceIds.stream().anyMatch(id -> id.startsWith("file:")
-                && isSame(FileConfigSource.resolveFilePath(id), file));
+        return sourceIds.stream().anyMatch(id -> isFile(id, file));
+    }
+
+    private static boolean isFile(String sourceId, Path file) {
+        if (!sourceId.startsWith("file:")) return false;
+        Path path;
+        try {
+            path = FileConfigSource.resolveFilePath(sourceId);
+        } catch (InvalidPathException e) {
+            return false; // no file can have this path
+        }
+        return isSame(path, file);
     }
 
     /** @return whether a write to either path changes the same file; true when that cannot be determined */
