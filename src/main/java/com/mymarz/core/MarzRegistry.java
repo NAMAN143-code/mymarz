@@ -42,9 +42,9 @@ import java.util.stream.Collectors;
  * returns, an update that was already running can no longer write to a removed binding.</p>
  *
  * <p>Registrations are added and removed under one lock for all keys. A platform message takes its
- * targets for all of its keys under that lock, and a config file is replaced under it, so neither
- * can see one key before and another key after a change to the registrations. The lock is never held
- * while a value is converted, a field is written or a listener runs.</p>
+ * targets for all of its keys under that lock, and a config file is written and replaced under it, so
+ * neither can see one key before and another key after a change to the registrations. The lock is never
+ * held while a value is converted, a field is written or a listener runs.</p>
  *
  * <p>Sensitivity: a setting (source and key) is masked as soon as one of its fields is sensitive.
  * It stays masked until its last field is removed, also when the sensitive field goes first,
@@ -597,10 +597,11 @@ public class MarzRegistry {
 
     /**
      * Replace a config file, unless a field of one of its keys has been registered or removed since the
-     * versions were taken. No field is registered or removed while the file is replaced. The update must
-     * be complete by now, because all registrations wait for it.
+     * versions were taken. No field is registered or removed from this check until the file is replaced,
+     * so a value that has become sensitive is not written to a temporary file either. All registrations
+     * wait for this, so the content must be complete by now.
      *
-     * @return the keys whose registrations have changed; the file is replaced only if there are none
+     * @return the keys whose registrations have changed; nothing is written unless there are none
      */
     Set<String> commitIfUnchanged(Map<String, Object> versions, ConfigFileWriter.Update update) throws IOException {
         synchronized (registrationLock) {

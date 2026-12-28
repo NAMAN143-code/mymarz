@@ -2,6 +2,8 @@ package com.mymarz.source;
 
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.condition.DisabledOnOs;
+import org.junit.jupiter.api.condition.OS;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
@@ -65,6 +67,52 @@ class ConfigFileWriterTest {
         writer.write(file, Map.of("max", "2", "new key", "a=b"));
         assertThat(Files.readString(file))
                 .isEqualTo("# limits\nmax=2\nlong=a,\\\n  b\n\nname=x\nnew\\ key=a\\=b\n");
+    }
+
+    @Test
+    @DisplayName("a prepared update writes nothing until it is committed")
+    void preparedInMemory() throws IOException {
+        Path file = file("a.yml", "a: 1\n");
+        ConfigFileWriter.Update update = writer.prepare(file, Map.of("a", "2"));
+        ConfigFileWriter.Update missing = writer.prepareMissing(dir.resolve("new/b.yml"), Map.of("b", "1"));
+
+        assertThat(dir).isDirectoryNotContaining(path -> !path.equals(file));
+        assertThat(file).hasContent("a: 1\n");
+
+        update.commit();
+        missing.commit();
+        assertThat(read(file)).containsOnly(Map.entry("a", "2"));
+        assertThat(read(dir.resolve("new/b.yml"))).containsOnly(Map.entry("b", "1"));
+    }
+
+    @Test
+    @DisabledOnOs(OS.WINDOWS)
+    @DisplayName("the temporary file is private, and the config file keeps its permissions")
+    void stagedPermissions() throws IOException {
+        Path file = file("a.yml", "a: 1\n");
+        Files.setPosixFilePermissions(file, PosixFilePermissions.fromString("rw-r--r--"));
+        ConfigFileWriter.Update update = writer.prepare(file, Map.of("a", "2"));
+
+        Path staged = update.stage();
+        assertThat(read(staged.toAbsolutePath())).containsOnly(Map.entry("a", "2"));
+        assertThat(PosixFilePermissions.toString(Files.getPosixFilePermissions(staged))).isEqualTo("rw-------");
+        Files.delete(staged);
+
+        update.commit();
+        assertThat(read(file)).containsOnly(Map.entry("a", "2"));
+        assertThat(PosixFilePermissions.toString(Files.getPosixFilePermissions(file))).isEqualTo("rw-r--r--");
+    }
+
+    @Test
+    @DisplayName("the temporary file is deleted when the config file cannot be replaced")
+    void failedCommit() throws IOException {
+        Path file = dir.resolve("a.yml");
+        ConfigFileWriter.Update update = writer.prepare(file, Map.of("a", "1"));
+        Files.createDirectories(file.resolve("child"));
+
+        assertThatThrownBy(update::commit).isInstanceOf(IOException.class);
+
+        assertThat(dir).isDirectoryNotContaining(path -> !path.equals(file));
     }
 
     @Test

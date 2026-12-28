@@ -65,11 +65,11 @@ public final class ConfigFileWriter {
     }
 
     /**
-     * Do all the work of {@link #write} except for replacing the file.
+     * Do all the work of {@link #write} except for writing to disk.
      *
      * @param file    the config file
      * @param changes flat dot-notation keys and their raw values
-     * @return the update, to be {@linkplain Update#commit committed} or only closed
+     * @return the update, which changes nothing until it is {@linkplain Update#commit committed}
      * @throws IOException if the file cannot be read, or updated without loss
      */
     public Update prepare(Path file, Map<String, String> changes) throws IOException {
@@ -77,11 +77,11 @@ public final class ConfigFileWriter {
     }
 
     /**
-     * Do all the work of {@link #writeMissing} except for replacing the file.
+     * Do all the work of {@link #writeMissing} except for writing to disk.
      *
      * @param file     the config file
      * @param defaults flat dot-notation keys and their raw values
-     * @return the update, to be {@linkplain Update#commit committed} or only closed
+     * @return the update, which changes nothing until it is {@linkplain Update#commit committed}
      * @throws IOException if the file cannot be read, or updated without loss
      */
     public Update prepareMissing(Path file, Map<String, String> defaults) throws IOException {
@@ -89,45 +89,61 @@ public final class ConfigFileWriter {
     }
 
     private static int commit(Update prepared) throws IOException {
-        try (prepared) {
-            prepared.commit();
-            return prepared.size();
-        }
+        prepared.commit();
+        return prepared.size();
     }
 
     /**
-     * New content for a config file, complete in a temporary file next to it. Close it in any case,
-     * to delete that file if it was not used.
+     * New content for a config file. It exists only in memory until it is committed, so an update that
+     * is not used leaves no trace on disk.
      */
-    public static final class Update implements AutoCloseable {
+    public static final class Update {
         private final int size;
         private final Path target;
         /** Null when there is nothing to change. */
-        private final Path temp;
+        private final String content;
 
-        private Update(int size, Path target, Path temp) {
+        private Update(int size, Path target, String content) {
             this.size = size;
             this.target = target;
-            this.temp = temp;
+            this.content = content;
         }
 
         /** @return the number of settings that differ from the previous content */
         public int size() { return size; }
 
         /**
-         * Replace the file in one step. Call it once at most.
+         * Write the content to a temporary file next to the config file, and replace the config file with
+         * it in one step. The temporary file is deleted if that fails.
          *
          * @throws IOException if the file cannot be replaced; it is unchanged then
          */
         public void commit() throws IOException {
-            if (temp != null) {
+            if (content == null) return;
+            Path temp = stage();
+            try {
+                if (Files.exists(target)) {
+                    var existing = Files.getFileAttributeView(target, PosixFileAttributeView.class);
+                    if (existing != null) Files.setPosixFilePermissions(temp, existing.readAttributes().permissions());
+                }
                 Files.move(temp, target, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
+            } finally {
+                Files.deleteIfExists(temp);
             }
         }
 
-        @Override
-        public void close() throws IOException {
-            if (temp != null) Files.deleteIfExists(temp);
+        /** Write the content to a new file that, where the file system supports it, only its owner can access. */
+        Path stage() throws IOException {
+            Path dir = target.getParent();
+            Files.createDirectories(dir);
+            // On POSIX file systems, this creates the file with the permissions rw-------.
+            Path temp = Files.createTempFile(dir, ".marz-write-", ".tmp");
+            try {
+                return Files.writeString(temp, content);
+            } catch (IOException | RuntimeException e) {
+                Files.deleteIfExists(temp);
+                throw e;
+            }
         }
     }
 
@@ -157,7 +173,7 @@ public final class ConfigFileWriter {
         if (!parse(after, name).equals(expected)) {
             throw new IOException("the update would change other settings in the file");
         }
-        return new Update(pending.size(), target, writeTemp(target, after));
+        return new Update(pending.size(), target, after);
     }
 
     /**
@@ -372,25 +388,5 @@ public final class ConfigFileWriter {
             // keep it as text
         }
         return value;
-    }
-
-    // ── Replacement ─────────────────────────────────────────────────
-
-    /** Write the new content next to the file, with the same permissions. */
-    private static Path writeTemp(Path target, String content) throws IOException {
-        Path dir = target.getParent();
-        Files.createDirectories(dir);
-        Path temp = Files.createTempFile(dir, ".marz-write-", ".tmp");
-        try {
-            Files.writeString(temp, content);
-            if (Files.exists(target)) {
-                var existing = Files.getFileAttributeView(target, PosixFileAttributeView.class);
-                if (existing != null) Files.setPosixFilePermissions(temp, existing.readAttributes().permissions());
-            }
-            return temp;
-        } catch (IOException | RuntimeException e) {
-            Files.deleteIfExists(temp);
-            throw e;
-        }
     }
 }
