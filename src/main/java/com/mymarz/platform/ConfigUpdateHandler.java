@@ -290,7 +290,7 @@ public class ConfigUpdateHandler implements PlatformMessageHandler {
         ack.put("key", key);
         ack.put("applied", true);
         ack.put("timestamp", Instant.now().toString());
-        return RegistrationHandler.toJson(ack);
+        return MessageJson.write(ack);
     }
 
     private String buildNack(String changeId, String key, String reason) {
@@ -302,7 +302,7 @@ public class ConfigUpdateHandler implements PlatformMessageHandler {
         nack.put("reason", reason);
         nack.put("applied", false);
         nack.put("timestamp", Instant.now().toString());
-        return RegistrationHandler.toJson(nack);
+        return MessageJson.write(nack);
     }
 
     // ═══════════════════════════════════════════════════════════════════

@@ -9,24 +9,35 @@ import com.mymarz.autoconfigure.MarzProperties;
 import com.mymarz.core.FieldBinding;
 import com.mymarz.core.MarzRegistry;
 import com.mymarz.type.TypeCoercer;
+import org.awaitility.Awaitility;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.extension.ExtendWith;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.Arguments;
 import org.junit.jupiter.params.provider.MethodSource;
 import org.junit.jupiter.params.provider.ValueSource;
+import org.springframework.boot.test.system.CapturedOutput;
+import org.springframework.boot.test.system.OutputCaptureExtension;
 
 import java.lang.reflect.Field;
 import java.math.BigDecimal;
 import java.util.ArrayDeque;
+import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Queue;
+import java.util.Set;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.stream.Stream;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /** How REGISTER and HEARTBEAT represent values. Every message is read by a parser that accepts only standard JSON. */
 class ReportedValuesTest {
@@ -37,6 +48,8 @@ class ReportedValuesTest {
             .enable(StreamReadFeature.STRICT_DUPLICATE_DETECTION)
             .enable(DeserializationFeature.FAIL_ON_TRAILING_TOKENS).build();
 
+    static class Rates extends LinkedHashMap<Integer, Double> {}
+
     static class Settings {
         volatile double rate = 1.5;
         volatile float ratio = 1.5f;
@@ -45,6 +58,8 @@ class ReportedValuesTest {
         volatile String[] names = {"a"};
         volatile int[][] matrix = {{1}};
         volatile String text = "a";
+        volatile Rates[] rates = {};
+        volatile char[] symbols = {'a'};
         volatile int sibling = 5;
     }
 
@@ -70,12 +85,12 @@ class ReportedValuesTest {
         bind(new Settings(), "sibling", false);
     }
 
-    /** The values and agreements that one message reports, by key. */
-    private record Report(Map<String, JsonNode> values, Map<String, String> agreement) {}
+    /** The values and agreements that one message reports by key, and the unsupported keys. */
+    private record Report(Map<String, JsonNode> values, Map<String, String> agreement, Set<String> unsupported) {}
 
     private Report register() throws Exception {
         handler.sendRegister();
-        var report = new Report(new HashMap<>(), new HashMap<>());
+        var report = new Report(new HashMap<>(), new HashMap<>(), new HashSet<>());
         JsonNode message = STRICT.readTree(sent.remove());
         assertThat(message.path("type").asText()).isEqualTo("REGISTER");
         assertThat(message.path("fieldCount").asInt()).isEqualTo(message.path("fields").size());
@@ -83,17 +98,19 @@ class ReportedValuesTest {
             String key = field.path("key").asText();
             if (field.has("currentValue")) report.values.put(key, field.get("currentValue"));
             if (field.has("agreement")) report.agreement.put(key, field.get("agreement").asText());
+            if (field.path("unsupported").booleanValue()) report.unsupported.add(key);
         }
         return report;
     }
 
     private Report heartbeat() throws Exception {
         handler.sendHeartbeat();
-        var report = new Report(new HashMap<>(), new HashMap<>());
+        var report = new Report(new HashMap<>(), new HashMap<>(), new HashSet<>());
         JsonNode message = STRICT.readTree(sent.remove());
         assertThat(message.path("type").asText()).isEqualTo("HEARTBEAT");
         message.path("values").fields().forEachRemaining(e -> report.values.put(e.getKey(), e.getValue()));
         message.path("agreement").fields().forEachRemaining(e -> report.agreement.put(e.getKey(), e.getValue().asText()));
+        message.path("unsupported").forEach(key -> report.unsupported.add(key.textValue()));
         return report;
     }
 
@@ -102,6 +119,7 @@ class ReportedValuesTest {
             assertThat(report.values).containsOnly(
                     Map.entry(key, STRICT.readTree(json)), Map.entry("sibling", STRICT.readTree("5")));
             assertThat(report.agreement).isEmpty();
+            assertThat(report.unsupported).isEmpty();
         }
     }
 
@@ -120,6 +138,9 @@ class ReportedValuesTest {
                 Arguments.of("weights", "[0.5, \"NaN\", \"-Infinity\"]", "[0.5,\"NaN\",\"-Infinity\"]"),
                 Arguments.of("names", "[\"a\\\"b\\\\c\", null, \"\\u0001\"]", "[\"a\\\"b\\\\c\",null,\"\\u0001\"]"),
                 Arguments.of("matrix", "[[1, 2], [], null]", "[[1,2],[],null]"),
+                Arguments.of("rates", "[{\"10\": 1.5, \"-2\": \"NaN\"}, {}]", "[{\"10\":1.5,\"-2\":\"NaN\"},{}]"),
+                Arguments.of("symbols", "\"a\uD83D\uDE80\"", "\"a\uD83D\uDE80\""),
+                Arguments.of("symbols", "\"\"", "\"\""),
                 Arguments.of("text", "\b\f\u0000\u001f\t\r\n\"\\/\u00e9", "\"\\b\\f\\u0000\\u001f\\t\\r\\n\\\"\\\\/\u00e9\""));
     }
 
@@ -218,6 +239,140 @@ class ReportedValuesTest {
         hold(value, false);
         handler.sendHeartbeat();
         assertThat(sent.peek()).contains("\"values\":{\"held\":" + json + "}");
+        assertThat(heartbeat()).isNotNull();
+    }
+
+    /** Each call returns the next text. */
+    static class Changing extends Number {
+        private final Queue<String> texts;
+        Changing(String... texts) { this.texts = new ArrayDeque<>(List.of(texts)); }
+        @Override public int intValue() { return 0; }
+        @Override public long longValue() { return 0; }
+        @Override public float floatValue() { return 0; }
+        @Override public double doubleValue() { return 0; }
+        @Override public String toString() { return texts.remove(); }
+    }
+
+    @Test
+    @DisplayName("a number is read once for each message, so it cannot change between the check and the output")
+    void changingNumber() throws Exception {
+        hold(new Changing("7.5", "NaN"), false);
+        assertThat(register().values).containsEntry("held", STRICT.readTree("7.5"));
+        assertThat(heartbeat().values).containsEntry("held", STRICT.readTree("\"NaN\""));
+    }
+
+    enum Region { EU { @Override public String toString() { return "Europe"; } } }
+
+    @Test
+    @DisplayName("text, integer and enum keys of a map become names")
+    void mapKeys() throws Exception {
+        Map<Object, Object> map = new LinkedHashMap<>();
+        map.put("a\"b", 1);
+        map.put(-3L, List.of(true));
+        map.put(Region.EU, null);
+        hold(map, false);
+        bind(new Settings(), "sibling", false);
+        assertReported("held", "{\"a\\\"b\":1,\"-3\":[true],\"EU\":null}");
+    }
+
+    private interface Text { String get(); }
+
+    private static Object withText(Text text) {
+        return new Object() {
+            @Override public String toString() { return text.get(); }
+        };
+    }
+
+    private static List<Object> containsItself() {
+        List<Object> list = new ArrayList<>();
+        list.add(list);
+        return list;
+    }
+
+    private static Map<Object, Object> nullKey() {
+        Map<Object, Object> map = new HashMap<>();
+        map.put(null, 1);
+        return map;
+    }
+
+    private static Stream<Arguments> unsupportedValues() {
+        return Stream.of(
+                Arguments.of("half of a pair", "marker\uD83D"),
+                Arguments.of("half of a pair in an array", new char[] {'\uDE80', 'a'}),
+                Arguments.of("a pair in two elements", new Character[] {'\uD83D', '\uDE80'}),
+                Arguments.of("half of a pair in a key", Map.of("marker\uD83D", 1)),
+                Arguments.of("keys with the same text", Map.of(1, "marker", "1", "marker")),
+                Arguments.of("key of another type", Map.of(1.5, "marker")),
+                Arguments.of("null key", nullKey()),
+                Arguments.of("nested without end", containsItself()),
+                Arguments.of("no text", withText(() -> null)),
+                Arguments.of("failing text", withText(() -> { throw new IllegalStateException("marker"); })),
+                Arguments.of("failing assertion", withText(() -> { throw new AssertionError("marker"); })),
+                Arguments.of("missing class", withText(() -> { throw new NoClassDefFoundError("marker"); })));
+    }
+
+    @ParameterizedTest(name = "{0}")
+    @MethodSource("unsupportedValues")
+    @ExtendWith(OutputCaptureExtension.class)
+    @DisplayName("a value without a representation is named and left out, and logged once without its content")
+    void unsupported(String name, Object value, CapturedOutput output) throws Exception {
+        hold(value, false);
+        bind(new Settings(), "sibling", false);
+        for (int i = 0; i < 2; i++) {
+            for (Report report : List.of(register(), heartbeat())) {
+                assertThat(report.values).containsOnly(Map.entry("sibling", STRICT.readTree("5")));
+                assertThat(report.agreement).isEmpty();
+                assertThat(report.unsupported).containsExactly("held");
+            }
+        }
+        assertThat(output.getAll().split("'held' cannot be sent", -1)).hasSize(2);
+        assertThat(output).doesNotContain("marker");
+
+        registry.clear();
+        hold(1, false);
+        bind(new Settings(), "sibling", false);
+        assertReported("held", "1");
+        hold(value, false);
+        assertThat(heartbeat().unsupported).as("fields that do not agree have no value to represent").isEmpty();
+    }
+
+    @Test
+    @DisplayName("a sensitive value is masked without being looked at")
+    void sensitiveIsNotRead() throws Exception {
+        AtomicInteger reads = new AtomicInteger();
+        hold(withText(() -> "marker" + reads.incrementAndGet()), true);
+        bind(new Settings(), "sibling", false);
+        assertReported("held", "\"***\"");
+        assertThat(reads).hasValue(0);
+    }
+
+    @Test
+    @DisplayName("half of a surrogate pair in a name does not stop a message")
+    void names() throws Exception {
+        registry.register("key\uD83D", new FieldBinding(new Object(), "Bean", "field", null, new AtomicReference<>(1),
+                int.class, "key\uD83D", SOURCE, false));
+        assertThat(register().values).containsOnlyKeys("key\uFFFD");
+        assertThat(heartbeat().values).containsOnlyKeys("key\uFFFD");
+    }
+
+    @Test
+    @DisplayName("heartbeats start although registering failed")
+    void heartbeatWithoutRegistration() throws Exception {
+        AtomicInteger attempts = new AtomicInteger();
+        config.setHeartbeatIntervalMs(5000);
+        var failing = new RegistrationHandler(registry, new PlatformAgent(config, List.of()) {
+            @Override public boolean isConnected() { return true; }
+            @Override public boolean send(String message) {
+                if (attempts.incrementAndGet() == 1) throw new IllegalStateException();
+                return sent.add(message);
+            }
+        }, config, "app", "test");
+        assertThatThrownBy(failing::onConnect).isInstanceOf(IllegalStateException.class);
+        try {
+            Awaitility.await().atMost(20, TimeUnit.SECONDS).until(() -> attempts.get() > 1);
+        } finally {
+            failing.onDisconnect();
+        }
         assertThat(heartbeat()).isNotNull();
     }
 }

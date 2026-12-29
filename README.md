@@ -353,8 +353,11 @@ While connected, the agent sends the host name and IP address, the application n
 Every message is standard JSON:
 
 - `NaN` and the infinities, which JSON has no numbers for, are the strings `"NaN"`, `"Infinity"` and `"-Infinity"`. In `REGISTER`, `type` tells them from a text setting.
-- Arrays, lists and maps are JSON arrays and objects. The same rules apply to their elements.
+- Arrays, lists and maps are JSON arrays and objects. The same rules apply to their elements. A map key can be text, an integer or an enum constant.
+- A `char[]` is a string.
 - An object of another class is a string with the result of its `toString()`.
+
+A few values cannot be written this way: text with half of a surrogate pair, a map with other keys or with two keys that have the same text, more than 500 nested levels, or an object whose `toString()` fails. Such a value is left out, and every other setting is still sent. In `REGISTER`, the entry of the setting has `"unsupported": true` and no `currentValue`. In `HEARTBEAT`, the key is not in `values`, but in the list `"unsupported": ["key"]`. As with `agreement` below, a receiver must drop the last value it has. The field itself is not affected, and the value is sent again as soon as it can be written. The log names the key once, never the value. A `sensitive` setting is always sent as `***`, so this does not happen to it.
 
 #### Settings whose fields disagree
 

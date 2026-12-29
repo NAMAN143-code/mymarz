@@ -67,7 +67,7 @@ final class ValueComparison {
             boolean equal = Objects.deepEquals(a, b);
             if (equal != Objects.deepEquals(b, a)) return Agreement.UNKNOWN;
             if (equal) return Agreement.AGREED;
-        } catch (RuntimeException | StackOverflowError e) {
+        } catch (RuntimeException | LinkageError | AssertionError | StackOverflowError e) {
             return Agreement.UNKNOWN;
         }
         return definesEquality(a.getClass()) ? Agreement.MIXED : Agreement.UNKNOWN;

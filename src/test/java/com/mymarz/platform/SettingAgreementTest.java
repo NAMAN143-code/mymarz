@@ -361,8 +361,8 @@ class SettingAgreementTest {
         });
         handler.startHeartbeat();
         try {
-            assertThat(sent.poll(10, TimeUnit.SECONDS)).contains("recovered");
-            assertThat(broken).isFalse();
+            assertThat(sent.poll(10, TimeUnit.SECONDS)).contains("\"unsupported\":[").doesNotContain("synthetic");
+            assertThat(sent.poll(10, TimeUnit.SECONDS)).contains("recovered").doesNotContain("unsupported");
         } finally {
             handler.stopHeartbeat();
         }

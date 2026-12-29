@@ -13,11 +13,14 @@ import java.util.Base64;
 import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 
 /** A minimal local WebSocket server, enough to stand in for the platform. */
 class FakePlatform implements AutoCloseable {
 
     final BlockingQueue<String> received = new LinkedBlockingQueue<>();
+    /** How often a client has connected. */
+    final AtomicInteger connections = new AtomicInteger();
     private final ServerSocket server;
     private volatile Socket client;
 
@@ -70,6 +73,7 @@ class FakePlatform implements AutoCloseable {
                 DataInputStream in = new DataInputStream(socket.getInputStream());
                 handshake(in, socket.getOutputStream());
                 client = socket;
+                connections.incrementAndGet();
                 while (true) readFrame(in);
             } catch (Exception connectionEnded) {
                 // accept the next connection, unless closed

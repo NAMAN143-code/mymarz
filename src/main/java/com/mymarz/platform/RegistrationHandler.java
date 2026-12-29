@@ -6,15 +6,14 @@ import com.mymarz.core.MarzRegistry;
 import com.mymarz.core.Redaction;
 import com.mymarz.core.SettingState;
 import com.mymarz.core.SourceIds;
+import com.mymarz.platform.MessageJson.UnsupportedValueException;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
-import java.lang.reflect.Array;
 import java.net.InetAddress;
 import java.time.Instant;
 import java.util.*;
 import java.util.concurrent.*;
-import java.util.regex.Pattern;
 
 /**
  * Handles REGISTER and HEARTBEAT message flows with the MARZ Platform.
@@ -30,14 +29,16 @@ import java.util.regex.Pattern;
  * setting in REGISTER, and in a map by key in HEARTBEAT. Without such fields, {@code agreement} is absent.
  * A sensitive setting always has the mask as its value, so only {@code agreement} tells its state.</p>
  *
+ * <p>A value that JSON or UTF-8 cannot represent is left out too, so that it cannot stop the other settings from being
+ * reported. {@code unsupported} says so: it is {@code true} in the entry of the setting in REGISTER, and a list of keys in
+ * HEARTBEAT. It is absent if there is no such value.</p>
+ *
  * @since 1.0.0
  */
 public class RegistrationHandler implements PlatformMessageHandler {
 
     private static final Logger log = LoggerFactory.getLogger(RegistrationHandler.class);
     private static final String MASKED = Redaction.MASK;
-    /** What JSON permits as a number. NaN and the infinities are not among them. */
-    private static final Pattern JSON_NUMBER = Pattern.compile("-?(0|[1-9]\\d*)(\\.\\d+)?([eE][+-]?\\d+)?");
 
     private final MarzRegistry registry;
     private final PlatformAgent agent;
@@ -47,6 +48,8 @@ public class RegistrationHandler implements PlatformMessageHandler {
     private final String instanceId;
 
     private ScheduledExecutorService heartbeatScheduler;
+    /** The keys that the last message named as unsupported, so that each is logged once and not in every message. */
+    private volatile Set<String> unsupportedKeys = Set.of();
 
     public RegistrationHandler(MarzRegistry registry, PlatformAgent agent,
                                 MarzProperties.Platform config,
@@ -61,8 +64,11 @@ public class RegistrationHandler implements PlatformMessageHandler {
 
     @Override
     public void onConnect() {
-        sendRegister();
-        startHeartbeat();
+        try {
+            sendRegister();
+        } finally {
+            startHeartbeat(); // also if registering failed: the connection is open
+        }
     }
 
     @Override
@@ -101,6 +107,7 @@ public class RegistrationHandler implements PlatformMessageHandler {
 
         // Collect all field bindings
         List<Map<String, Object>> fields = new ArrayList<>();
+        Map<String, String> unsupported = new LinkedHashMap<>();
         registry.getSettingStates().forEach((id, state) -> {
             // Report the source as declared; the platform groups settings by it. If the fields declare it
             // differently, report the platform source, because it lets the platform change the setting.
@@ -113,7 +120,14 @@ public class RegistrationHandler implements PlatformMessageHandler {
             Map<String, Object> fieldInfo = new LinkedHashMap<>();
             fieldInfo.put("key", id.key());
             fieldInfo.put("type", state.types().get(0));
-            if (hasReportableValue(state)) fieldInfo.put("currentValue", reportedValue(state));
+            if (hasReportableValue(state)) {
+                try {
+                    fieldInfo.put("currentValue", reportedValue(state));
+                } catch (UnsupportedValueException e) {
+                    fieldInfo.put("unsupported", true);
+                    unsupported.put(id.key(), e.getMessage());
+                }
+            }
             fieldInfo.put("sourceUri", Redaction.uri(declaredSource));
             fieldInfo.put("sensitive", state.sensitive());
             fieldInfo.put("bindingCount", state.bindingCount());
@@ -122,8 +136,9 @@ public class RegistrationHandler implements PlatformMessageHandler {
         });
         payload.put("fields", fields);
         payload.put("fieldCount", fields.size());
+        logUnsupported(unsupported);
 
-        String json = toJson(payload);
+        String json = MessageJson.write(payload);
         boolean sent = agent.send(json);
 
         if (sent) {
@@ -193,14 +208,23 @@ public class RegistrationHandler implements PlatformMessageHandler {
         // is reported per source in REGISTER only.
         Map<String, Object> values = new LinkedHashMap<>();
         Map<String, Object> notAgreed = new LinkedHashMap<>();
+        Map<String, String> unsupported = new LinkedHashMap<>();
         registry.getSettingStatesByKey().forEach((key, state) -> {
-            if (hasReportableValue(state)) values.put(key, reportedValue(state));
+            if (hasReportableValue(state)) {
+                try {
+                    values.put(key, reportedValue(state));
+                } catch (UnsupportedValueException e) {
+                    unsupported.put(key, e.getMessage());
+                }
+            }
             if (!state.isAgreed()) notAgreed.put(key, state.agreement().name());
         });
         payload.put("values", values);
         if (!notAgreed.isEmpty()) payload.put("agreement", notAgreed);
+        if (!unsupported.isEmpty()) payload.put("unsupported", List.copyOf(unsupported.keySet()));
+        logUnsupported(unsupported);
 
-        String json = toJson(payload);
+        String json = MessageJson.write(payload);
         boolean sent = agent.send(json);
 
         if (sent) {
@@ -217,8 +241,19 @@ public class RegistrationHandler implements PlatformMessageHandler {
         return state.sensitive() || state.isAgreed();
     }
 
-    private static Object reportedValue(SettingState state) {
-        return state.sensitive() ? MASKED : state.value();
+    /** A sensitive value is not even looked at. */
+    private static Object reportedValue(SettingState state) throws UnsupportedValueException {
+        return state.sensitive() ? MASKED : MessageJson.encode(state.value());
+    }
+
+    /** @param unsupported the reason for each key, without any part of the value */
+    private void logUnsupported(Map<String, String> unsupported) {
+        Set<String> known = unsupportedKeys;
+        unsupportedKeys = Set.copyOf(unsupported.keySet());
+        unsupported.forEach((key, reason) -> {
+            if (known.contains(key)) return;
+            log.warn("The value of '{}' cannot be sent to the platform: {}. The other settings are not affected.", key, reason);
+        });
     }
 
     private String generateInstanceId() {
@@ -247,76 +282,5 @@ public class RegistrationHandler implements PlatformMessageHandler {
             return pkg.getImplementationVersion();
         }
         return "dev";
-    }
-
-    /**
-     * Simple JSON serializer for platform messages.
-     * Avoids Jackson dependency — the library stays zero-dep.
-     *
-     * <p>Arrays become JSON arrays. A number that JSON cannot represent becomes a string, such as {@code "NaN"}
-     * or {@code "-Infinity"}, because one bad value would make the whole message unreadable. Objects of other types
-     * become their text.</p>
-     */
-    static String toJson(Map<String, Object> map) {
-        StringBuilder sb = new StringBuilder("{");
-        boolean first = true;
-        for (var entry : map.entrySet()) {
-            if (!first) sb.append(",");
-            first = false;
-            sb.append("\"").append(escapeJson(entry.getKey())).append("\":");
-            appendJsonValue(sb, entry.getValue());
-        }
-        sb.append("}");
-        return sb.toString();
-    }
-
-    @SuppressWarnings("unchecked")
-    private static void appendJsonValue(StringBuilder sb, Object value) {
-        if (value == null) {
-            sb.append("null");
-        } else if (value instanceof String s) {
-            sb.append("\"").append(escapeJson(s)).append("\"");
-        } else if (value instanceof Boolean || value instanceof Number && JSON_NUMBER.matcher(value.toString()).matches()) {
-            sb.append(value);
-        } else if (value instanceof Map<?, ?> map) {
-            sb.append(toJson((Map<String, Object>) map));
-        } else if (value instanceof List<?> list) {
-            sb.append("[");
-            boolean first = true;
-            for (Object item : list) {
-                if (!first) sb.append(",");
-                first = false;
-                appendJsonValue(sb, item);
-            }
-            sb.append("]");
-        } else if (value.getClass().isArray()) {
-            sb.append("[");
-            for (int i = 0; i < Array.getLength(value); i++) {
-                if (i > 0) sb.append(",");
-                appendJsonValue(sb, Array.get(value, i));
-            }
-            sb.append("]");
-        } else {
-            sb.append("\"").append(escapeJson(String.valueOf(value))).append("\"");
-        }
-    }
-
-    private static String escapeJson(String s) {
-        StringBuilder sb = new StringBuilder(s.length());
-        for (int i = 0; i < s.length(); i++) {
-            char c = s.charAt(i);
-            switch (c) {
-                case '\\' -> sb.append("\\\\");
-                case '"' -> sb.append("\\\"");
-                case '\n' -> sb.append("\\n");
-                case '\r' -> sb.append("\\r");
-                case '\t' -> sb.append("\\t");
-                default -> {
-                    if (c < 0x20) sb.append(String.format("\\u%04x", (int) c));
-                    else sb.append(c);
-                }
-            }
-        }
-        return sb.toString();
     }
 }

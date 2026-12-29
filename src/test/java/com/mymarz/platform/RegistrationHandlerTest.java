@@ -152,25 +152,25 @@ class RegistrationHandlerTest {
     }
 
     @Test
-    @DisplayName("toJson handles nested maps and lists")
+    @DisplayName("a message handles nested maps and lists")
     void jsonSerialization() {
         Map<String, Object> payload = Map.of(
                 "type", "TEST",
                 "count", 42,
                 "flag", true
         );
-        String json = RegistrationHandler.toJson(new java.util.LinkedHashMap<>(payload));
+        String json = MessageJson.write(new java.util.LinkedHashMap<>(payload));
         assertThat(json).contains("\"type\":\"TEST\"");
         assertThat(json).contains("\"count\":42");
         assertThat(json).contains("\"flag\":true");
     }
 
     @Test
-    @DisplayName("toJson escapes special characters")
+    @DisplayName("a message escapes special characters")
     void jsonEscaping() {
         Map<String, Object> payload = new java.util.LinkedHashMap<>();
         payload.put("message", "line1\nline2\ttab\"quote");
-        String json = RegistrationHandler.toJson(payload);
+        String json = MessageJson.write(payload);
         assertThat(json).contains("\\n");
         assertThat(json).contains("\\t");
         assertThat(json).contains("\\\"");
