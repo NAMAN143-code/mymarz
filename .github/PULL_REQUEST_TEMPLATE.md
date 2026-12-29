@@ -16,6 +16,6 @@ Closes #
 ## Checklist
 
 - [ ] Tests pass (`mvn clean verify`)
-- [ ] Code coverage >= 80%
-- [ ] Javadoc added for public APIs
+- [ ] At least 80% line and 80% branch coverage (checked by `mvn clean verify`)
+- [ ] Javadoc added for public types and methods
 - [ ] README updated if needed

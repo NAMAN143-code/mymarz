@@ -1,6 +1,7 @@
 package com.mymarz.core;
 
 import com.mymarz.annotation.Marz;
+import com.mymarz.source.InsecureSourceException;
 import com.mymarz.type.MarzRangeException;
 import com.mymarz.type.MarzTypeException;
 import com.mymarz.type.NumericRange;
@@ -296,6 +297,8 @@ public class MarzBeanPostProcessor implements DestructionAwareBeanPostProcessor,
         if (sourceResolver == null) return null;
         try {
             return sourceResolver.resolve(annotation.source());
+        } catch (InsecureSourceException e) {
+            throw e; // a mistake in the configuration, not a source that is offline
         } catch (Exception e) {
             log.warn("Failed to open source '{}': {}", Redaction.uri(annotation.source()), Redaction.cause(e));
             return null;

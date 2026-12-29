@@ -4,7 +4,7 @@ on:
   pull_request:
     branches: [ main ]
   push:
-    branches: [ main ]
+    branches: [ main, develop ]
 
 permissions:
   contents: read
@@ -13,6 +13,8 @@ jobs:
   build:
     runs-on: ubuntu-latest
     strategy:
+      # A failure on one Java version must not hide the result on the other.
+      fail-fast: false
       matrix:
         java: [ '17', '21' ]
 
@@ -54,10 +56,34 @@ jobs:
           consumer-checks/processor/check.sh maven "$MARZ_VERSION"
           consumer-checks/processor/check.sh gradle "$MARZ_VERSION"
 
+      - name: Coverage summary
+        if: ${{ !cancelled() }}
+        run: |
+          report=target/site/jacoco/jacoco.csv
+          {
+            echo "### Coverage on Java ${{ matrix.java }}"
+            echo
+            echo "Commit $(git rev-parse HEAD)"
+            echo
+            if [ -f "$report" ]; then
+              echo "| Counter | Covered | Total | Ratio |"
+              echo "| --- | --- | --- | --- |"
+              awk -F, '
+                NR > 1 { bm += $6; bc += $7; lm += $8; lc += $9 }
+                END {
+                  printf "| Lines | %d | %d | %.1f%% |\n", lc, lc + lm, 100 * lc / (lc + lm)
+                  printf "| Branches | %d | %d | %.1f%% |\n", bc, bc + bm, 100 * bc / (bc + bm)
+                }' "$report"
+            else
+              echo "No report: the build stopped before the coverage was measured."
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+
       - name: Upload Coverage Report
-        if: matrix.java == '17'
+        if: ${{ !cancelled() }}
         uses: actions/upload-artifact@v4
         with:
-          name: coverage-report
+          name: coverage-report-java-${{ matrix.java }}
           path: target/site/jacoco/
+          if-no-files-found: warn
           retention-days: 7

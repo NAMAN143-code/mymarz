@@ -26,6 +26,10 @@ import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 import org.springframework.core.env.Environment;
 
+/**
+ * Creates the MARZ beans of an application, unless {@code marz.enabled} is {@code false}. An application can
+ * replace most of them with a bean of its own.
+ */
 @AutoConfiguration
 @ConditionalOnProperty(prefix = "marz", name = "enabled", havingValue = "true", matchIfMissing = true)
 @EnableConfigurationProperties(MarzProperties.class)
@@ -52,7 +56,7 @@ public class MarzAutoConfiguration {
                                                       SourceStrategyResolver strategyResolver,
                                                       MarzProperties properties) {
         return new ConfigSourceResolver(parser, registry, strategyResolver,
-                properties.getDefaultSource(), properties.getSafetyNetIntervalMs());
+                properties.getDefaultSource(), properties.getSafetyNetIntervalMs(), properties.getHttp().toOptions());
     }
 
     @Bean @ConditionalOnMissingBean

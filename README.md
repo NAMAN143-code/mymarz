@@ -115,6 +115,7 @@ We have not published benchmarks yet. Measure with your own file sizes and platf
 | The source is… | What happens |
 |----------------|--------------|
 | Missing, unreadable, or an HTTP error | Every field keeps its value. MARZ keeps retrying. |
+| An HTTP response that is [too large or too slow](#http-sources) | The same. The part that arrived is not used. |
 | Malformed, followed by extra content, or its root is not a map (an explicit `null` included) | Every field keeps its value. The log names the position of the error, not the content. |
 | An HTML or XML page from an HTTP source | Every field keeps its value, even if the status is 200. Proxies and login pages can answer in place of the config server. |
 | Blank, after it had settings | Every field keeps its value, because a blank file is usually one that is still being written. |
@@ -246,7 +247,7 @@ Bounds are strings so that every `long` can be written exactly. On a `double` fi
 | Key **removed** from the source at runtime | If `defaultValue` is declared, the field **reverts to it**; otherwise the field **retains its current value**. A removed key never writes `null` to a primitive field. |
 | Value can't be converted (e.g. `"abc"` for an `int`) or is outside the [permitted range](#permitted-range) | The field keeps its value, a failure `MarzEvent` is published, and the key is retried — other keys in the same update still apply. |
 
-MARZ reads your config files and does not change them. To let it add missing keys with their `defaultValue` at startup, set `marz.write-back-enabled: true`. A default is written only if it could be converted and was applied to the field. It goes to the file the field reads, which for a field without its own `source` is `marz.default-source`. A key that is already in the file is never replaced at startup, even if its value cannot be used. A setting is not written if any field bound to it is `sensitive`, or if its fields declare different defaults. A default is not written either once the bean that declared it is gone. If beans are added or removed while a file is being updated, these rules are checked again before anything is written, so a value that has just become sensitive does not reach a temporary file either. Rewriting a YAML file loses its comments.
+MARZ reads your config files and does not change them. To let it add missing keys with their `defaultValue` at startup, set `marz.write-back-enabled: true`. A default is written only if it could be converted and was applied to the field. It goes to the file the field reads, which for a field without its own `source` is `marz.default-source`. A key that is already in the file is never replaced at startup, even if its value cannot be used. A setting is not written if any field bound to it is `sensitive`, or if its fields declare different defaults, because one of them would then change at the next start. A default is not written either once the bean that declared it is gone. If beans are added or removed while a file is being updated, these rules are checked again before anything is written, so a value that has just become sensitive does not reach a temporary file either. Rewriting a YAML file loses its comments.
 
 ## Common Pitfalls
 
@@ -314,6 +315,23 @@ marz:
   write-back-enabled: false        # Let MARZ change your config files (default: false)
 ```
 
+### HTTP sources
+
+```yaml
+marz:
+  http:
+    max-response-bytes: 1048576      # Largest accepted response (default: 1 MiB)
+    https-only: false                # Refuse http:// sources (default: false; recommended in production: true)
+    allow-loopback-http: false       # With https-only, still accept http:// to localhost, for development
+```
+
+- **Size.** The limit counts the bytes of the body as they arrive, and applies to the first load and to every poll. A response over the limit is handled like a failed request: the transfer is closed, nothing of it is used, and every field keeps its value. At startup, the fields take their defaults. **Before you upgrade, check the size of your documents. If one is larger than 1 MiB, set `max-response-bytes` first:** a running application would keep its last settings, but one that starts would use its defaults. For YAML there is also the parser's own limit of 3,145,728 characters.
+- **Time.** A response must be complete within 10 seconds, from connecting to the last byte. This is not configurable.
+- **Transport.** By default, `http://` sources work as before. **For production, we recommend `https-only: true` with `allow-loopback-http: false`,** because plain HTTP lets anyone on the network path change your settings. With `https-only: true`, a field or `marz.default-source` with an `http://` URL stops the startup with an `InsecureSourceException`, before any request is sent. An HTTPS source that is only offline does not stop it. `allow-loopback-http` accepts `localhost`, `127.0.0.0/8` and `[::1]`, but no other name that leads to this machine.
+- Redirects are not followed, and certificates and host names are checked as usual in Java.
+
+These settings do not apply to the WebSocket connection to the platform.
+
 ### Platform connection (experimental)
 
 The agent starts only when `marz.platform.api-key` is set. Do not use it in production yet.
@@ -327,6 +345,34 @@ marz:
 ```
 
 While connected, the agent sends the host name and IP address, the application name, the source locations, and the current values of settings that are not marked `sensitive`. The platform can change only fields declared with a platform source, unless you set `override-local-sources: true`. A platform message changes only beans that existed when it arrived, for all of its keys. A bean created while the message is applied gets the next change.
+
+**The platform server does not support this message format yet.** An application can be shown as online, and its heartbeats can be acknowledged, although none of its settings were stored and `agreement` was ignored. This section describes what the starter sends. Before you rely on it, check that your receiver supports it.
+
+#### How values are written
+
+Every message is standard JSON:
+
+- `NaN` and the infinities, which JSON has no numbers for, are the strings `"NaN"`, `"Infinity"` and `"-Infinity"`. In `REGISTER`, `type` tells them from a text setting.
+- Arrays, lists and maps are JSON arrays and objects. The same rules apply to their elements.
+- An object of another class is a string with the result of its `toString()`.
+
+#### Settings whose fields disagree
+
+Fields that share a source and key can hold different values, for example when one of them rejected a value outside its [permitted range](#permitted-range). Such a setting has no single value, so neither message reports one:
+
+| Fields of the setting | `REGISTER`, in the entry of the setting | `HEARTBEAT` |
+|-----------------------|-----------------------------------------|-------------|
+| Hold the same value (which can be `null`) | `currentValue` | The key is in `values` |
+| Hold different values | No `currentValue`, but `"agreement": "MIXED"` | The key is not in `values`, but in `agreement`: `{"rate.limit": "MIXED"}` |
+| Cannot be compared, for example text and a number | The same, with `UNKNOWN` | The same, with `UNKNOWN` |
+| Any of these, if the setting is `sensitive` | `currentValue` is `***`, and `agreement` as above | `values` contains `***`, and `agreement` as above |
+| Read the key from more than one source | One entry for each source | The key is not in the message |
+
+A receiver that keeps the last value of a key must drop it when `agreement` names the key. The next message without the key in `agreement` has the new common value. `agreement` is absent when it has nothing to report, so a message about fields that agree has the same structure as before.
+
+In Java, use `MarzRegistry.getSettingStates()`, which returns the state of every setting. `getSettingStatesByKey()` does the same by key, without the keys that are read from more than one source.
+
+**When you upgrade:** `getSettingSnapshots()` and `getStateSnapshot()` now leave out settings whose fields disagree, where they used to return the value of one field. Check with `containsKey` before you use an entry: a setting whose fields all hold `null` is still included.
 
 ## Thread Safety
 

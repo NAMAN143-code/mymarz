@@ -11,6 +11,7 @@ import java.io.IOException;
 import java.util.AbstractList;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.Comparator;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.Iterator;
@@ -348,7 +349,8 @@ public class MarzRegistry {
      * slow listener cannot block another writer or the removal of a binding.</p>
      *
      * <p>Conversion also runs outside the lock, so the registration can be retired at any time
-     * before the write. That is checked under the lock, and a retired registration is skipped.</p>
+     * before the write. That is checked under the lock, and again after the old and new values are compared,
+     * because an {@code equals} method can remove the binding. A retired registration is skipped.</p>
      *
      * @return false if the registration was skipped
      */
@@ -380,9 +382,10 @@ public class MarzRegistry {
         synchronized (registration.lock) {
             if (registration.state.retired) return false;
             oldValue = binding.ref().get();
-            if (Objects.equals(oldValue, coerced)) {
-                return true; // no-op — protects against duplicate WatchService events
-            }
+            boolean unchanged = Objects.equals(oldValue, coerced);
+            // The comparison can run application code, which can remove this binding on the same thread.
+            if (registration.state.retired) return false;
+            if (unchanged) return true; // no-op — protects against duplicate WatchService events
             if (binding.field() != null) {
                 try {
                     // The field is volatile by contract (enforced at startup by the
@@ -646,40 +649,85 @@ public class MarzRegistry {
     }
 
     /**
-     * Returns the current value of every setting, identified by source and key.
+     * Returns what the fields of every setting hold, and whether they agree. Fields that are updated or
+     * removed while this method runs can be seen before or after the change.
+     *
+     * @return the state of each setting, identified by source and key
+     * @since 0.1.3
      */
-    public Map<SettingId, FieldStateSnapshot> getSettingSnapshots() {
+    public Map<SettingId, SettingState> getSettingStates() {
         Map<SettingId, List<Registration>> bySetting = new LinkedHashMap<>();
         keyToBindings.forEach((key, registrations) -> registrations.entries.forEach(r ->
                 bySetting.computeIfAbsent(new SettingId(r.binding.sourceId(), key), id -> new ArrayList<>()).add(r)));
 
+        Map<SettingId, SettingState> observed = new LinkedHashMap<>();
+        bySetting.forEach((id, registrations) -> observed.put(id, observe(registrations)));
+        // After all values have been read and compared, because masking can be switched on meanwhile
+        observed.replaceAll((id, state) -> new SettingState(state.agreement(), state.value(),
+                bySetting.get(id).stream().anyMatch(r -> r.state.masked), state.bindingCount(), state.types()));
+        return observed;
+    }
+
+    /** @return the state of one setting, marked as sensitive until that has been checked */
+    private static SettingState observe(List<Registration> registrations) {
+        // Sorted, so that the reported field does not depend on which bean was created first
+        List<FieldBinding> bindings = registrations.stream().map(r -> r.binding)
+                .sorted(Comparator.comparing((FieldBinding b) -> b.targetType().getSimpleName())
+                        .thenComparing(b -> b.targetType().getName()))
+                .toList();
+        List<Object> values = new ArrayList<>();
+        for (FieldBinding binding : bindings) values.add(binding.ref().get());
+        return new SettingState(ValueComparison.compare(values), values.get(0), true, bindings.size(),
+                bindings.stream().map(b -> b.targetType().getSimpleName()).distinct().toList());
+    }
+
+    /**
+     * Returns the current value of every setting whose fields agree on one, identified by source and key.
+     *
+     * <p>A setting whose fields hold different values, or values that cannot be compared, has no single
+     * value and is left out. Use {@link #getSettingStates()} to see every setting.</p>
+     */
+    public Map<SettingId, FieldStateSnapshot> getSettingSnapshots() {
         Map<SettingId, FieldStateSnapshot> snapshot = new LinkedHashMap<>();
-        bySetting.forEach((id, registrations) -> {
-            FieldBinding first = registrations.get(0).binding;
-            Object value = first.ref().get(); // before the masking, which can be switched on meanwhile
-            snapshot.put(id, new FieldStateSnapshot(
-                    value,
-                    registrations.stream().anyMatch(r -> r.state.masked),
-                    registrations.size(),
-                    first.targetType().getSimpleName()));
+        getSettingStates().forEach((id, state) -> {
+            if (state.isAgreed()) snapshot.put(id, snapshotOf(state));
         });
         return snapshot;
+    }
+
+    private static FieldStateSnapshot snapshotOf(SettingState state) {
+        return new FieldStateSnapshot(state.value(), state.sensitive(), state.bindingCount(), state.types().get(0));
     }
 
     /**
      * Returns a snapshot of all registered keys and their current values.
      *
-     * <p>A key that is bound to more than one source has no single value, so it is left out
-     * here. Use {@link #getSettingSnapshots()} to see every setting.</p>
+     * <p>A key that is bound to more than one source, or whose fields do not agree, has no single
+     * value, so it is left out here. Use {@link #getSettingStates()} to see every setting.</p>
      */
     public Map<String, FieldStateSnapshot> getStateSnapshot() {
         Map<String, FieldStateSnapshot> snapshot = new HashMap<>();
-        Set<String> ambiguous = new HashSet<>();
-        getSettingSnapshots().forEach((id, state) -> {
-            if (snapshot.put(id.key(), state) != null) ambiguous.add(id.key());
+        getSettingStatesByKey().forEach((key, state) -> {
+            if (state.isAgreed()) snapshot.put(key, snapshotOf(state));
         });
-        snapshot.keySet().removeAll(ambiguous);
         return snapshot;
+    }
+
+    /**
+     * Returns the state of every key that is bound to a single source. A key that is bound to more than
+     * one source is left out, because each of them has a state of its own.
+     *
+     * @return the state of each such key, see {@link #getSettingStates()}
+     * @since 0.1.3
+     */
+    public Map<String, SettingState> getSettingStatesByKey() {
+        Map<String, SettingState> byKey = new HashMap<>();
+        Set<String> ambiguous = new HashSet<>();
+        getSettingStates().forEach((id, state) -> {
+            if (byKey.put(id.key(), state) != null) ambiguous.add(id.key());
+        });
+        byKey.keySet().removeAll(ambiguous);
+        return byKey;
     }
 
     /**
@@ -752,7 +800,7 @@ public class MarzRegistry {
     public record SettingId(String sourceId, String key) {}
 
     /**
-     * Snapshot of a field's current state for reporting.
+     * The common value of the fields of a setting, for reporting.
      */
     public record FieldStateSnapshot(
             Object value,

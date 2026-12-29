@@ -24,7 +24,7 @@ import java.util.stream.Collectors;
 /**
  * Handles CONFIG_UPDATE and CONFIG_SYNC messages from the MARZ Platform.
  *
- * <p><strong>Hot path</strong> (synchronous, &lt;1ms target): HMAC validate → 
+ * <p><strong>Hot path</strong> (synchronous, &lt;1ms target): HMAC validate →
  * {@code registry.onPlatformChange()} → volatile {@code field.set()} →
  * MarzEvent published → CONFIG_ACK sent. The ACK is sent only when every targeted
  * field holds the new value.</p>

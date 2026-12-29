@@ -34,7 +34,7 @@ public class SelfRegistrar {
     private final Queue<MissingKey> missingKeys = new ConcurrentLinkedQueue<>();
     private final ConfigFileWriter writer = new ConfigFileWriter();
     private final boolean writeBackEnabled;
-    /** Bindings to check for sensitive fields, or null when used without a {@link MarzBeanPostProcessor}. */
+    /** The registered fields, which can prevent a default from being saved, or null when used without a {@link MarzBeanPostProcessor}. */
     private volatile MarzRegistry registry;
 
     /** Create a registrar that never changes a config file. */
@@ -162,7 +162,7 @@ public class SelfRegistrar {
             // The owner is checked last: all fields can be replaced after the check for sensitive ones.
             if (!isBound(mk) || isSensitive(mk.key(), filePath) || mk.isAbandoned()) continue;
             String other = defaults.putIfAbsent(mk.key(), mk.defaultValue());
-            if (other != null && !other.equals(mk.defaultValue())) found.add(mk.key());
+            if (other != null && !other.equals(mk.defaultValue()) || isContradicted(mk, filePath)) found.add(mk.key());
         }
         defaults.keySet().removeAll(found);
         if (conflicts.addAll(found)) {
@@ -179,6 +179,20 @@ public class SelfRegistrar {
         if (bindings == null) return true;
         String sourceId = SourceIds.canonical(missing.sourceUri());
         return bindings.getBindings(missing.key()).stream().anyMatch(b -> b.sourceId().equals(sourceId));
+    }
+
+    /**
+     * Whether a registered field that reads the same setting declares another default. The declarations are
+     * compared, not the recorded defaults: a field is registered before its missing default is recorded.
+     * A default that could not be converted counts too, because its field would take the saved one instead.
+     */
+    private boolean isContradicted(MissingKey missing, Path file) {
+        MarzRegistry bindings = registry;
+        if (bindings == null) return false;
+        return bindings.getBindings(missing.key()).stream()
+                .filter(b -> b.defaultValue() != null && !b.defaultValue().isEmpty())
+                .filter(b -> !b.defaultValue().equals(missing.defaultValue()))
+                .anyMatch(b -> WriteTargets.isAnyFile(Set.of(b.sourceId()), file));
     }
 
     private boolean isSensitive(String key, Path file) {
