@@ -11,6 +11,16 @@
       "sourceType": "com.mymarz.autoconfigure.MarzProperties"
     },
     {
+      "name": "marz.health",
+      "type": "com.mymarz.autoconfigure.MarzProperties$Health",
+      "sourceType": "com.mymarz.autoconfigure.MarzProperties"
+    },
+    {
+      "name": "marz.metrics",
+      "type": "com.mymarz.autoconfigure.MarzProperties$Metrics",
+      "sourceType": "com.mymarz.autoconfigure.MarzProperties"
+    },
+    {
       "name": "marz.platform",
       "type": "com.mymarz.autoconfigure.MarzProperties$Platform",
       "sourceType": "com.mymarz.autoconfigure.MarzProperties"
@@ -57,6 +67,18 @@
       "type": "java.lang.Boolean",
       "description": "With https-only, still accept plain HTTP to localhost and loopback addresses. Meant for development.",
       "defaultValue": false
+    },
+    {
+      "name": "marz.health.enabled",
+      "type": "java.lang.Boolean",
+      "description": "Add the state of the config sources to the health endpoint, as marzSources. Needs Actuator. It is UP or DEGRADED, never DOWN.",
+      "defaultValue": false
+    },
+    {
+      "name": "marz.metrics.enabled",
+      "type": "java.lang.Boolean",
+      "description": "Publish the marz.source.* meters if the application has a Micrometer MeterRegistry.",
+      "defaultValue": true
     },
     {
       "name": "marz.platform.api-key",

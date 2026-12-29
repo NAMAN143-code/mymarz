@@ -327,6 +327,34 @@ sourceResolver.getSourceStatuses().forEach((name, status) ->
 - Reading the status never reads the source, and does not wait for a check.
 - A file is checked when it changes and at every backup checksum, so `lastSuccess` of a healthy file can be up to 60s old.
 
+### Actuator and Micrometer (optional)
+
+```yaml
+marz:
+  health:
+    enabled: false      # Add marzSources to /actuator/health (default: false)
+  metrics:
+    enabled: true       # Publish marz.source.* meters if there is a MeterRegistry (default: true)
+```
+
+The starter does not add either library. Without them, these settings have no effect. Reading the health or the meters never checks a source, and does not delay an update.
+
+**Health** shows the status of each source by name. It is `UP`, or `DEGRADED` when the last check of a source failed or a setting is pending. It is never `DOWN`, because the application still has its last accepted settings. By default, Spring Boot leaves `DEGRADED` out of the overall status and answers with HTTP status 200, and the liveness and readiness groups do not contain `marzSources`. If you want a degraded source to count, set `management.endpoint.health.status.order`.
+
+**Metrics** need a `MeterRegistry` bean. Actuator creates one, or you declare your own.
+
+| Meter | Unit | Tags |
+|-------|------|------|
+| `marz.source.checks` (count and time) | One check of one source, the load at startup included. The time is for reading it, not for updating fields. | `transport`, `outcome`: `valid`, `failed` |
+| `marz.source.updates` (counter) | One setting that a check tried to change while the application was running | `transport`, `outcome`: see below |
+| `marz.source.failing` (gauge) | Sources whose last check failed | `transport` |
+| `marz.source.pending` (gauge) | Settings that a field rejected, and that will be tried again | `transport` |
+| `marz.source.age` (gauge) | The longest time since a source was last found valid. `NaN` if none was yet: see `marz.source.failing` | `transport` |
+
+`transport` is `file`, `http` or `classpath`. The `outcome` of a setting is `applied` if a field changed and none rejected the value, `partial` if a field changed and another one rejected it, and `rejected` if no field changed and at least one rejected it. A pending setting counts as `rejected` each time it is tried again without effect. These are not counted: unchanged documents, keys that no field uses, values that all fields already have, polls that are skipped, and changes sent by the platform.
+
+A useful alert is `marz.source.failing` above 0 for several minutes. The health shows which source it is.
+
 ## Configuration
 
 ```yaml
@@ -423,7 +451,7 @@ When Spring destroys a bean, MARZ stops writing to its fields before the bean's 
 ## Requirements
 
 - Java 17+
-- Spring Boot 3.x (Actuator is optional)
+- Spring Boot 3.x (Actuator and Micrometer are optional)
 - Spring Framework 6.x
 - Jackson 2.x, see below
 
