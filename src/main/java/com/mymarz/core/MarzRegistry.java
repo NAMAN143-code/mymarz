@@ -148,7 +148,7 @@ public class MarzRegistry {
      */
     public Set<String> onSourceChange(String sourceId, Map<String, String> changedKeys) {
         Predicate<FieldBinding> owned = ownedBy(sourceId);
-        Set<String> failed = new HashSet<>();
+        SourceUpdate update = new SourceUpdate();
         // The bindings are looked up when the turn of the key comes. A field registered during this call
         // read its value from the source before the change, and the source reports a change only once.
         changedKeys.forEach((key, newRawValue) -> {
@@ -157,9 +157,11 @@ public class MarzRegistry {
             Registrations all = keyToBindings.get(key);
             if (all == null) return;
             List<Registration> recipients = all.entries.stream().filter(r -> owned.test(r.binding)).toList();
-            if (dispatch(sourceId, key, newRawValue, recipients).failure() != null) failed.add(key);
+            Outcome outcome = dispatch(sourceId, key, newRawValue, recipients);
+            if (outcome.failure() != null) update.add(key);
+            if (outcome.changed()) update.addChanged(key);
         });
-        return failed;
+        return update;
     }
 
     /**
@@ -311,19 +313,26 @@ public class MarzRegistry {
     /**
      * @param failure the first reason why a binding did not take the value, or null
      * @param reached whether a binding took the value or already had it
+     * @param changed whether a binding took the value and had another one before
      */
-    private record Outcome(ApplyFailure failure, boolean reached) {}
+    private record Outcome(ApplyFailure failure, boolean reached, boolean changed) {}
+
+    /** What happened to a binding that did not reject the value. */
+    private enum Applied { CHANGED, UNCHANGED, SKIPPED }
 
     /** Apply the value of one key to the given registrations, skipping those that have been removed. */
     private Outcome dispatch(String sourceId, String key, String newRawValue, List<Registration> recipients) {
         ApplyFailure failure = null;
+        boolean changed = false;
         Set<SettingId> applied = new HashSet<>();
         Set<SettingId> failed = new HashSet<>();
         for (Registration registration : recipients) {
             FieldBinding binding = registration.binding;
             SettingId setting = new SettingId(binding.sourceId(), key);
             try {
-                if (applyToBinding(sourceId, key, newRawValue, registration)) applied.add(setting);
+                Applied result = applyToBinding(sourceId, key, newRawValue, registration);
+                if (result != Applied.SKIPPED) applied.add(setting);
+                if (result == Applied.CHANGED) changed = true;
             } catch (ApplyException ex) {
                 // Nobody needs the value any more, so the source must not retry it.
                 if (registration.state.retired) continue;
@@ -337,7 +346,7 @@ public class MarzRegistry {
         boolean reached = !applied.isEmpty();
         applied.removeAll(failed);
         failingSettings.removeAll(applied); // recovered: log the next failure as new
-        return new Outcome(failure, reached);
+        return new Outcome(failure, reached, changed);
     }
 
     /**
@@ -352,9 +361,9 @@ public class MarzRegistry {
      * before the write. That is checked under the lock, and again after the old and new values are compared,
      * because an {@code equals} method can remove the binding. A retired registration is skipped.</p>
      *
-     * @return false if the registration was skipped
+     * @return whether the value changed, or {@link Applied#SKIPPED} if the registration had been removed
      */
-    private boolean applyToBinding(String sourceId, String key, String newRawValue,
+    private Applied applyToBinding(String sourceId, String key, String newRawValue,
                                 Registration registration) throws ApplyException {
         FieldBinding binding = registration.binding;
         String raw = newRawValue;
@@ -362,7 +371,7 @@ public class MarzRegistry {
             // Removed key: revert to declared default if present, else retain current value.
             raw = binding.defaultValue();
             if (raw == null || raw.isEmpty()) {
-                return true; // retain last value — never write null to a (possibly primitive) field
+                return Applied.UNCHANGED; // retain last value — never write null to a (possibly primitive) field
             }
         }
 
@@ -380,12 +389,12 @@ public class MarzRegistry {
 
         final Object oldValue;
         synchronized (registration.lock) {
-            if (registration.state.retired) return false;
+            if (registration.state.retired) return Applied.SKIPPED;
             oldValue = binding.ref().get();
             boolean unchanged = Objects.equals(oldValue, coerced);
             // The comparison can run application code, which can remove this binding on the same thread.
-            if (registration.state.retired) return false;
-            if (unchanged) return true; // no-op — protects against duplicate WatchService events
+            if (registration.state.retired) return Applied.SKIPPED;
+            if (unchanged) return Applied.UNCHANGED; // no-op — protects against duplicate WatchService events
             if (binding.field() != null) {
                 try {
                     // The field is volatile by contract (enforced at startup by the
@@ -405,7 +414,7 @@ public class MarzRegistry {
                 sensitive ? Redaction.MASK : oldValue, sensitive ? Redaction.MASK : coerced);
 
         publish(binding, new MarzEvent(binding.bean(), key, oldValue, coerced, sourceId, sensitive));
-        return true;
+        return Applied.CHANGED;
     }
 
     /**

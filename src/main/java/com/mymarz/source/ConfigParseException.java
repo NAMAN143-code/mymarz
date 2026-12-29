@@ -10,7 +10,19 @@ package com.mymarz.source;
  */
 public class ConfigParseException extends RuntimeException {
 
+    private final boolean blank;
+
     public ConfigParseException(String message) {
+        this(message, false);
+    }
+
+    /** @param blank whether the only problem is that the document is blank */
+    ConfigParseException(String message, boolean blank) {
         super(message);
+        this.blank = blank;
+    }
+
+    boolean isBlank() {
+        return blank;
     }
 }

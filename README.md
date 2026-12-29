@@ -304,6 +304,29 @@ For `sensitive = true`, `getOldValue()` and `getNewValue()` return `***`. If sev
 
 Startup logs name each field and its key, never the value. HTTP source URLs are logged without user info, query and fragment, but the path is shown, so do not put a token there.
 
+## Source Health
+
+`isAvailable()` tells whether a source might be usable: whether a file is readable, or an HTTP source has settings or has not failed often. It stays `true` for a malformed file, and for an HTTP source that serves its last settings while every poll fails. To see whether the settings are up to date, inject `ConfigSourceResolver`:
+
+```java
+sourceResolver.getSourceStatuses().forEach((name, status) ->
+        log.info("{}: last valid {}, failing: {}", name, status.lastSuccess(), status.isFailing()));
+```
+
+| `SourceStatus` | Meaning |
+|----------------|---------|
+| `lastCheck` | When MARZ last read the source, with any result. An HTTP poll that is skipped because the source backs off is not a check. |
+| `lastSuccess` | When the source was last found valid: a valid document (which can be empty), an unchanged checksum, or a `304`. `null` if it never was. |
+| `lastChange` | When a check last changed a field while the application was running. Values loaded at startup do not count. |
+| `consecutiveFailures`, `failure` | How many checks have failed since the last success, startup included, and why the last one did: `NOT_FOUND`, `UNREADABLE`, `BLANK`, `INVALID`, `TOO_LARGE`, `TIMEOUT`, `HTTP_STATUS`, `CONNECTION` or `UNEXPECTED`. |
+| `pendingSettings` | How many settings were rejected by a field and will be tried again. The source itself is fine then. |
+| `totals` | Counts of checks and of applied, partly applied and rejected settings. |
+
+- **Names** such as `file-1` or `http-2` do not tell the location, which can be confidential. The log at startup does: `Config source http-2 is https://config-server/api/v1/config`. A name can differ at the next start.
+- A valid source does not mean that all fields of a setting agree. Use `MarzRegistry.getSettingStates()` for that.
+- Reading the status never reads the source, and does not wait for a check.
+- A file is checked when it changes and at every backup checksum, so `lastSuccess` of a healthy file can be up to 60s old.
+
 ## Configuration
 
 ```yaml

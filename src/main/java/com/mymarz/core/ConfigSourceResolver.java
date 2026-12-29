@@ -12,10 +12,16 @@ import java.net.URL;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
 import java.nio.file.Paths;
+import java.time.Duration;
+import java.time.Instant;
 import java.util.Collection;
 import java.util.Collections;
+import java.util.LinkedHashMap;
+import java.util.Locale;
 import java.util.Map;
+import java.util.TreeMap;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -40,6 +46,9 @@ public class ConfigSourceResolver {
 
     /** Sources by identity, so that two spellings of one file share a watcher. */
     private final Map<String, ConfigSource> sources = new ConcurrentHashMap<>();
+    /** The number of each source, by identity, in the order in which they were created. */
+    private final Map<String, Integer> numbers = new ConcurrentHashMap<>();
+    private final AtomicInteger lastNumber = new AtomicInteger();
 
     /** Create a resolver whose HTTP sources use {@link HttpSourceOptions#DEFAULTS}. */
     public ConfigSourceResolver(ConfigFormatParser parser, MarzRegistry registry,
@@ -85,8 +94,43 @@ public class ConfigSourceResolver {
         ConfigSource cached = sources.get(id);
         if (cached != null) return cached;
         ConfigSource created = createSource(sourceUri);
-        if (created != null) sources.put(SourceIds.canonical(created.sourceId()), created);
+        if (created != null) {
+            String createdId = SourceIds.canonical(created.sourceId());
+            sources.put(createdId, created);
+            numbers.computeIfAbsent(createdId, key -> {
+                int number = lastNumber.incrementAndGet();
+                if (created instanceof ObservedSource observed) {
+                    log.info("Config source {} is {}", nameOf(observed.status(), number), display(sourceUri));
+                }
+                return number;
+            });
+        }
         return created;
+    }
+
+    /**
+     * What the checks of each source have found. Does not check any source.
+     *
+     * <p>A name such as {@code file-1} is the transport and the position in the order in which the sources were created.
+     * It says nothing about the location, which can be confidential. The log at startup tells which source has which
+     * name. Names can differ between two starts of an application.</p>
+     *
+     * @return the status of each source by name, in the order of their creation. A source that is used by several
+     *         fields, or is written in several ways, is there once.
+     * @since 0.1.3
+     */
+    public Map<String, SourceStatus> getSourceStatuses() {
+        Map<Integer, SourceStatus> byNumber = new TreeMap<>();
+        numbers.forEach((id, number) -> {
+            if (sources.get(id) instanceof ObservedSource observed) byNumber.put(number, observed.status());
+        });
+        Map<String, SourceStatus> byName = new LinkedHashMap<>();
+        byNumber.forEach((number, status) -> byName.put(nameOf(status, number), status));
+        return byName;
+    }
+
+    private static String nameOf(SourceStatus status, int number) {
+        return status.transport().name().toLowerCase(Locale.ROOT) + "-" + number;
     }
 
     /** Start all created sources. Called by SmartLifecycle after BPP completes. */
@@ -170,10 +214,12 @@ public class ConfigSourceResolver {
             // Resource is inside a JAR — read once, no watching possible
             log.info("Classpath resource '{}' is inside a JAR (protocol: {}). " +
                     "Initial values will load but changes require restart.", uri, resourceUrl.getProtocol());
+            long started = System.nanoTime();
             try (var is = resourceUrl.openStream()) {
                 String content = new String(is.readAllBytes(), StandardCharsets.UTF_8);
                 Map<String, String> parsed = parser.parseStrict(content, uri);
-                return new StaticConfigSource(uri, parsed);
+                return new StaticConfigSource(uri, parsed, SourceStatus.readOnce(SourceStatus.Transport.CLASSPATH,
+                        Instant.now(), Duration.ofNanos(System.nanoTime() - started)));
             } catch (ConfigParseException e) {
                 log.error("Classpath resource '{}' was not accepted: {}", uri, e.getMessage());
                 return null;
@@ -215,11 +261,13 @@ public class ConfigSourceResolver {
      * Read-only config source for JAR-internal classpath resources.
      * Loads once at creation — no change detection (can't watch inside JARs).
      */
-    private static class StaticConfigSource implements ConfigSource {
+    private static class StaticConfigSource implements ConfigSource, ObservedSource {
         private final String uri;
         private final Map<String, String> values;
+        private final SourceStatus status;
 
-        StaticConfigSource(String uri, Map<String, String> values) {
+        StaticConfigSource(String uri, Map<String, String> values, SourceStatus status) {
+            this.status = status;
             this.uri = uri;
             this.values = Map.copyOf(values);
         }
@@ -227,6 +275,7 @@ public class ConfigSourceResolver {
         @Override public String resolve(String key) { return values.get(key); }
         @Override public boolean isAvailable() { return true; }
         @Override public String sourceId() { return uri; }
+        @Override public SourceStatus status() { return status; }
         @Override public String scheme() { return "classpath"; }
     }
 }

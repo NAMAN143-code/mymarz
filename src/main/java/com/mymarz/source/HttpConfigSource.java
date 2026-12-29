@@ -2,7 +2,10 @@ package com.mymarz.source;
 
 import com.mymarz.core.ConfigSource;
 import com.mymarz.core.MarzRegistry;
+import com.mymarz.core.ObservedSource;
 import com.mymarz.core.Redaction;
+import com.mymarz.core.SourceFailure;
+import com.mymarz.core.SourceStatus;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -10,6 +13,8 @@ import java.io.IOException;
 import java.net.URI;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
+import java.net.http.HttpTimeoutException;
+import java.time.Clock;
 import java.time.Duration;
 import java.util.Map;
 import java.util.Set;
@@ -28,7 +33,7 @@ import java.util.regex.Pattern;
  *
  * @since 1.0.0
  */
-public class HttpConfigSource implements ConfigSource {
+public class HttpConfigSource implements ConfigSource, ObservedSource {
 
     private static final Logger log = LoggerFactory.getLogger(HttpConfigSource.class);
 
@@ -52,6 +57,7 @@ public class HttpConfigSource implements ConfigSource {
     private final MarzRegistry registry;
     private final long httpPollIntervalSeconds;
     private final BoundedHttpReader reader;
+    private final SourceMonitor monitor;
 
     private volatile Map<String, String> cachedState = Map.of();
     /** Keys that failed to apply in the last batch. Another field may have accepted the same value. */
@@ -78,12 +84,15 @@ public class HttpConfigSource implements ConfigSource {
      */
     public HttpConfigSource(String uri, ConfigFormatParser parser, MarzRegistry registry,
                             long httpPollIntervalSeconds, HttpSourceOptions options) {
-        this(uri, parser, registry, httpPollIntervalSeconds, options, HTTP_TIMEOUT);
+        this(uri, parser, registry, httpPollIntervalSeconds, options, HTTP_TIMEOUT, Clock.systemUTC());
     }
 
-    /** @param timeout the time in which a response has to be complete */
+    /**
+     * @param timeout the time in which a response has to be complete
+     * @param clock   the time of the checks in {@link #status()}. The backoff does not use it.
+     */
     HttpConfigSource(String uri, ConfigFormatParser parser, MarzRegistry registry,
-                     long httpPollIntervalSeconds, HttpSourceOptions options, Duration timeout) {
+                     long httpPollIntervalSeconds, HttpSourceOptions options, Duration timeout, Clock clock) {
         this.uri = uri;
         this.displayUri = Redaction.uri(uri);
         this.parser = parser;
@@ -92,6 +101,7 @@ public class HttpConfigSource implements ConfigSource {
         this.endpoint = URI.create(uri);
         options.check(endpoint);
         this.reader = new BoundedHttpReader(options.maxResponseBytes(), timeout);
+        this.monitor = new SourceMonitor(SourceStatus.Transport.HTTP, clock);
         initialLoad();
         log.info("HttpConfigSource created: {} ({} keys, poll every {}s)",
                 displayUri, cachedState.size(), this.httpPollIntervalSeconds);
@@ -99,6 +109,7 @@ public class HttpConfigSource implements ConfigSource {
 
     @Override public String resolve(String key) { return cachedState.get(key); }
     @Override public boolean isAvailable() { return !cachedState.isEmpty() || consecutiveFailures < MAX_CONSECUTIVE_FAILURES; }
+    @Override public SourceStatus status() { return monitor.status(); }
     @Override public String sourceId() { return uri; }
     @Override public String scheme() { return endpoint.getScheme(); }
 
@@ -144,20 +155,30 @@ public class HttpConfigSource implements ConfigSource {
             log.debug("Circuit breaker retry for {} (failure #{})", displayUri, consecutiveFailures);
         }
 
+        SourceMonitor.Check check = monitor.begin();
         try {
             HttpRequest.Builder rb = HttpRequest.newBuilder().uri(endpoint).GET();
-            if (lastEtag != null) rb.header("If-None-Match", lastEtag);
+            String etag = lastEtag;
+            if (etag != null) rb.header("If-None-Match", etag);
 
             HttpResponse<String> response = reader.send(rb);
             int status = response.statusCode();
 
-            if (status == 304) { resetFailures(); return; }
+            if (status == 304) {
+                // Without a condition, the server has not compared anything.
+                if (etag != null) check.valid();
+                else check.failed(SourceFailure.HTTP_STATUS);
+                resetFailures();
+                return;
+            }
 
             if (status == 200) {
                 Map<String, String> newState = parseBody(response.body());
+                check.valid();
                 Map<String, String> previousState = cachedState;
                 Map<String, String> changedKeys = FileConfigSource.diff(previousState, newState, pendingKeys);
                 Set<String> failed = Set.of();
+                check.applying(changedKeys.size());
                 if (!changedKeys.isEmpty()) {
                     log.debug("HTTP poll detected {} changed key(s) from {}", changedKeys.size(), displayUri);
                     // KAN-98: per-key isolation; retain failed keys for retry.
@@ -165,6 +186,7 @@ public class HttpConfigSource implements ConfigSource {
                     cachedState = FileConfigSource.advanceCache(previousState, newState, failed);
                     pendingKeys = failed;
                 }
+                check.applied(changedKeys.keySet(), failed);
                 if (failed.isEmpty()) {
                     lastEtag = etagOf(response);
                 } else {
@@ -178,14 +200,17 @@ public class HttpConfigSource implements ConfigSource {
                 return;
             }
 
+            check.failed(SourceFailure.HTTP_STATUS);
             recordFailure();
             log.warn("HTTP {} from {} (failure #{}/{})", status, displayUri, consecutiveFailures, MAX_CONSECUTIVE_FAILURES);
         } catch (ConfigParseException | BoundedHttpReader.ResponseTooLargeException e) {
             // The settings and the ETag both stay at the last accepted response.
+            check.failed(reasonOf(e));
             recordFailure();
             log.warn("Response from {} was not accepted: {}. Keeping the last accepted settings (failure #{}/{})",
                     displayUri, e.getMessage(), consecutiveFailures, MAX_CONSECUTIVE_FAILURES);
         } catch (IOException e) {
+            check.failed(reasonOf(e));
             recordFailure();
             log.warn("HTTP error polling {}: {} (failure #{}/{})", displayUri, Redaction.cause(e), consecutiveFailures, MAX_CONSECUTIVE_FAILURES);
         } catch (InterruptedException e) {
@@ -193,6 +218,7 @@ public class HttpConfigSource implements ConfigSource {
         } catch (CancellationException e) {
             log.debug("Polling of {} was stopped during a request", displayUri);
         } catch (Exception e) {
+            check.failed(SourceFailure.UNEXPECTED);
             recordFailure();
             log.error("Unexpected error polling {}: {}", displayUri, Redaction.cause(e));
         }
@@ -201,7 +227,7 @@ public class HttpConfigSource implements ConfigSource {
     private Map<String, String> parseBody(String body) {
         // A pending key counts as a setting: one of its fields may have accepted the value.
         if (body.isBlank() && !(cachedState.isEmpty() && pendingKeys.isEmpty())) {
-            throw new ConfigParseException("the response is blank (to remove every setting, return {})");
+            throw new ConfigParseException("the response is blank (to remove every setting, return {})", true);
         }
         // Proxies and login pages can answer 200 with a page that is, by accident, valid YAML or
         // .properties. The Content-Type is not used, because many servers send text/html by default.
@@ -209,6 +235,13 @@ public class HttpConfigSource implements ConfigSource {
             throw new ConfigParseException("the response is an HTML or XML page");
         }
         return Map.copyOf(parser.parseStrict(body, uri));
+    }
+
+    private static SourceFailure reasonOf(Exception e) {
+        if (e instanceof ConfigParseException invalid) return invalid.isBlank() ? SourceFailure.BLANK : SourceFailure.INVALID;
+        if (e instanceof BoundedHttpReader.ResponseTooLargeException) return SourceFailure.TOO_LARGE;
+        if (e instanceof HttpTimeoutException) return SourceFailure.TIMEOUT;
+        return e instanceof IOException ? SourceFailure.CONNECTION : SourceFailure.UNEXPECTED;
     }
 
     private static String etagOf(HttpResponse<?> response) {
@@ -239,18 +272,24 @@ public class HttpConfigSource implements ConfigSource {
     }
 
     private void initialLoad() {
+        SourceMonitor.Check check = monitor.begin();
         try {
             HttpResponse<String> response = reader.send(HttpRequest.newBuilder().uri(endpoint).GET());
             if (response.statusCode() == 200) {
                 cachedState = parseBody(response.body());
                 lastEtag = etagOf(response);
+                check.valid();
+            } else {
+                check.failed(SourceFailure.HTTP_STATUS);
             }
         } catch (ConfigParseException | BoundedHttpReader.ResponseTooLargeException e) {
+            check.failed(reasonOf(e));
             log.warn("HttpConfigSource initial load of {} was not accepted: {}", displayUri, e.getMessage());
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
             log.warn("HttpConfigSource initial load of {} was interrupted", displayUri);
         } catch (Exception e) {
+            check.failed(reasonOf(e));
             log.warn("HttpConfigSource initial load failed for {}: {}", displayUri, Redaction.cause(e));
         }
     }
