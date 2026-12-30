@@ -33,6 +33,9 @@ import java.util.concurrent.*;
  * reported. {@code unsupported} says so: it is {@code true} in the entry of the setting in REGISTER, and a list of keys in
  * HEARTBEAT. It is absent if there is no such value.</p>
  *
+ * <p>A setting whose key contains half of a surrogate pair is in neither message. UTF-8 cannot represent the key, and any
+ * replacement could be the key of another setting.</p>
+ *
  * @since 1.0.0
  */
 public class RegistrationHandler implements PlatformMessageHandler {
@@ -50,6 +53,8 @@ public class RegistrationHandler implements PlatformMessageHandler {
     private ScheduledExecutorService heartbeatScheduler;
     /** The keys that the last message named as unsupported, so that each is logged once and not in every message. */
     private volatile Set<String> unsupportedKeys = Set.of();
+    /** The keys that no message can contain. Each is logged once. */
+    private final Set<String> unreportedKeys = ConcurrentHashMap.newKeySet();
 
     public RegistrationHandler(MarzRegistry registry, PlatformAgent agent,
                                 MarzProperties.Platform config,
@@ -109,6 +114,7 @@ public class RegistrationHandler implements PlatformMessageHandler {
         List<Map<String, Object>> fields = new ArrayList<>();
         Map<String, String> unsupported = new LinkedHashMap<>();
         registry.getSettingStates().forEach((id, state) -> {
+            if (!hasReportableKey(id.key())) return;
             // Report the source as declared; the platform groups settings by it. If the fields declare it
             // differently, report the platform source, because it lets the platform change the setting.
             String declaredSource = registry.getBindings(id.key()).stream()
@@ -210,6 +216,7 @@ public class RegistrationHandler implements PlatformMessageHandler {
         Map<String, Object> notAgreed = new LinkedHashMap<>();
         Map<String, String> unsupported = new LinkedHashMap<>();
         registry.getSettingStatesByKey().forEach((key, state) -> {
+            if (!hasReportableKey(key)) return;
             if (hasReportableValue(state)) {
                 try {
                     values.put(key, reportedValue(state));
@@ -235,6 +242,14 @@ public class RegistrationHandler implements PlatformMessageHandler {
     // ═══════════════════════════════════════════════════════════════════
     // HELPERS
     // ═══════════════════════════════════════════════════════════════════
+
+    private boolean hasReportableKey(String key) {
+        if (MessageJson.isWhole(key)) return true;
+        if (unreportedKeys.add(key)) {
+            log.warn("The setting '{}' is not reported to the platform, because its key contains half of a surrogate pair.", key);
+        }
+        return false;
+    }
 
     /** @return whether a message can show a value; the mask of a sensitive setting stands for any value */
     private static boolean hasReportableValue(SettingState state) {

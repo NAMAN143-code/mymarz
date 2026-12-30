@@ -410,6 +410,8 @@ Every message is standard JSON:
 
 A few values cannot be written this way: text with half of a surrogate pair, a map with other keys or with two keys that have the same text, more than 500 nested levels, or an object whose `toString()` fails. Such a value is left out, and every other setting is still sent. In `REGISTER`, the entry of the setting has `"unsupported": true` and no `currentValue`. In `HEARTBEAT`, the key is not in `values`, but in the list `"unsupported": ["key"]`. As with `agreement` below, a receiver must drop the last value it has. The field itself is not affected, and the value is sent again as soon as it can be written. The log names the key once, never the value. A `sensitive` setting is always sent as `***`, so this does not happen to it.
 
+A setting whose key contains half of a surrogate pair is in neither message, because the key cannot be sent, and a replacement could be the key of another setting. The log says so once. The setting itself works as usual.
+
 #### Settings whose fields disagree
 
 Fields that share a source and key can hold different values, for example when one of them rejected a value outside its [permitted range](#permitted-range). Such a setting has no single value, so neither message reports one:

@@ -39,8 +39,8 @@ final class MessageJson {
     private MessageJson() {}
 
     /**
-     * Write a message. Its text, such as names and keys, is always accepted: half of a surrogate pair, which UTF-8
-     * cannot represent, is replaced.
+     * Write a message. Its text is always accepted: half of a surrogate pair, which UTF-8 cannot represent, is
+     * replaced. That can make two texts the same, so the key of a setting must be {@linkplain #isWhole whole}.
      *
      * @param message maps, lists, text, numbers, booleans and {@link Encoded} values
      */
@@ -67,6 +67,11 @@ final class MessageJson {
             throw new UnsupportedValueException(Redaction.cause(e)); // from code of the application
         }
         return new Encoded(writer.out.toString());
+    }
+
+    /** @return whether UTF-8 can represent the text, which it cannot if there is half of a surrogate pair */
+    static boolean isWhole(String text) {
+        return replaceHalfPairs(text).equals(text);
     }
 
     private void appendMessage(Object part) {
@@ -154,7 +159,7 @@ final class MessageJson {
 
     private void appendWholeText(String text) throws UnsupportedValueException {
         if (text == null) throw new UnsupportedValueException("its text is null");
-        if (!replaceHalfPairs(text).equals(text)) throw new UnsupportedValueException("it contains half of a surrogate pair");
+        if (!isWhole(text)) throw new UnsupportedValueException("it contains half of a surrogate pair");
         appendText(text);
     }
 

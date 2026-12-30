@@ -346,13 +346,37 @@ class ReportedValuesTest {
         assertThat(reads).hasValue(0);
     }
 
-    @Test
-    @DisplayName("half of a surrogate pair in a name does not stop a message")
-    void names() throws Exception {
-        registry.register("key\uD83D", new FieldBinding(new Object(), "Bean", "field", null, new AtomicReference<>(1),
-                int.class, "key\uD83D", SOURCE, false));
-        assertThat(register().values).containsOnlyKeys("key\uFFFD");
-        assertThat(heartbeat().values).containsOnlyKeys("key\uFFFD");
+    private void bindNamed(String key, Object value, boolean sensitive) {
+        registry.register(key, new FieldBinding(new Object(), "Bean", "field", null, new AtomicReference<>(value),
+                value.getClass(), key, SOURCE, sensitive));
+    }
+
+    @ParameterizedTest(name = "broken name first: {0}")
+    @ValueSource(booleans = {true, false})
+    @ExtendWith(OutputCaptureExtension.class)
+    @DisplayName("a name with half of a surrogate pair is not reported, and is not mistaken for another setting")
+    void names(boolean brokenFirst, CapturedOutput output) throws Exception {
+        if (!brokenFirst) bindNamed("key\uFFFD", 7, false);
+        // One of each kind of entry: a value, a masked value, a disagreement, and a value that cannot be sent
+        bindNamed("key\uD83D", 6, false);
+        bindNamed("key\uDE80", "hidden", true);
+        bindNamed("\uD83Dkey", 1, false);
+        bindNamed("\uD83Dkey", 2, false);
+        bindNamed("\uDE80key", "\uD83D", false);
+        if (brokenFirst) bindNamed("key\uFFFD", 7, false);
+        bindNamed("key\uD83D\uDE80", 8, false);
+        bindNamed("secret", "hidden", true);
+
+        for (int i = 0; i < 2; i++) {
+            for (Report report : List.of(register(), heartbeat())) {
+                assertThat(report.values).isEqualTo(Map.of("key\uFFFD", STRICT.readTree("7"),
+                        "key\uD83D\uDE80", STRICT.readTree("8"), "secret", STRICT.readTree("\"***\"")));
+                assertThat(report.agreement).isEmpty();
+                assertThat(report.unsupported).isEmpty();
+            }
+        }
+        assertThat(output.getAll().split("its key contains half", -1)).as("logged once for each name").hasSize(5);
+        assertThat(output).doesNotContain("hidden");
     }
 
     @Test
