@@ -125,9 +125,9 @@ public class MarzRegistry {
      * with a platform source but currently resolve through {@code marz.default-source}.</p>
      *
      * <p><strong>Per-key / per-binding isolation (KAN-98):</strong> a value that cannot be
-     * converted (e.g. {@code "abc"} for an {@code int} key), is outside the declared range or
-     * cannot be written affects only that binding — every other key and binding in the batch is
-     * still applied. A failure publishes a {@linkplain MarzEvent#failure failure event} and an
+     * converted (e.g. {@code "abc"} for an {@code int} key), is outside the declared range,
+     * cannot be compared with the current one or cannot be written affects only that binding — every
+     * other key and binding in the batch is still applied. A failure publishes a {@linkplain MarzEvent#failure failure event} and an
      * ERROR log (deduped), and the key is returned so the calling source can keep it pending and
      * retry it on the next detection cycle instead of swallowing it permanently.</p>
      *
@@ -359,7 +359,8 @@ public class MarzRegistry {
      *
      * <p>Conversion also runs outside the lock, so the registration can be retired at any time
      * before the write. That is checked under the lock, and again after the old and new values are compared,
-     * because an {@code equals} method can remove the binding. A retired registration is skipped.</p>
+     * because an {@code equals} method can remove the binding. A retired registration is skipped. If the comparison
+     * fails, the field keeps its value.</p>
      *
      * @return whether the value changed, or {@link Applied#SKIPPED} if the registration had been removed
      */
@@ -378,7 +379,7 @@ public class MarzRegistry {
         final Object coerced;
         try {
             coerced = typeCoercer.coerce(raw, binding.targetType());
-        } catch (Exception e) {
+        } catch (Exception | LinkageError | AssertionError | StackOverflowError e) {
             throw new ApplyException(ApplyFailure.TYPE_MISMATCH, e);
         }
         try {
@@ -391,7 +392,12 @@ public class MarzRegistry {
         synchronized (registration.lock) {
             if (registration.state.retired) return Applied.SKIPPED;
             oldValue = binding.ref().get();
-            boolean unchanged = Objects.equals(oldValue, coerced);
+            boolean unchanged;
+            try {
+                unchanged = Objects.equals(oldValue, coerced);
+            } catch (Exception | LinkageError | AssertionError | StackOverflowError e) {
+                throw new ApplyException(ApplyFailure.WRITE_FAILED, e);
+            }
             // The comparison can run application code, which can remove this binding on the same thread.
             if (registration.state.retired) return Applied.SKIPPED;
             if (unchanged) return Applied.UNCHANGED; // no-op — protects against duplicate WatchService events
@@ -424,7 +430,7 @@ public class MarzRegistry {
     private void publish(FieldBinding binding, MarzEvent event) {
         try {
             eventPublisher.publishEvent(event);
-        } catch (Exception e) {
+        } catch (Exception | LinkageError | AssertionError | StackOverflowError e) {
             log.error("MARZ: a MarzEvent listener failed for key '{}' on {}.{} ({}). "
                             + "The outcome of the change is not affected.",
                     event.getKey(), binding.beanClassName(), binding.fieldName(), Redaction.cause(e));
@@ -552,7 +558,7 @@ public class MarzRegistry {
     private static final class ApplyException extends Exception {
         private final ApplyFailure reason;
 
-        ApplyException(ApplyFailure reason, Exception cause) {
+        ApplyException(ApplyFailure reason, Throwable cause) {
             super(reason.name(), cause);
             this.reason = reason;
         }

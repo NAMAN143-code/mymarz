@@ -414,6 +414,9 @@ public class FileConfigSource implements ConfigSource, ObservedSource {
                 // KAN-98: push FIRST, then advance the cache only for keys that
                 // actually applied. The failed keys are retained at their previous
                 // cached value so the next detection cycle re-diffs and retries them.
+                // Until the registry has returned, any field may have changed: if it throws, all keys are tried again.
+                pendingKeys = Set.copyOf(changedKeys.keySet());
+                lastKnownChecksum = 0;
                 failed = registry.onSourceChange(sourceId(), changedKeys);
                 cachedState = advanceCache(previousState, newState, failed);
                 pendingKeys = failed;

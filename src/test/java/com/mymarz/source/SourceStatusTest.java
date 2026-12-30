@@ -2,6 +2,7 @@ package com.mymarz.source;
 
 import com.mymarz.core.ConfigSource;
 import com.mymarz.core.FieldBinding;
+import com.mymarz.core.MarzEvent;
 import com.mymarz.core.MarzRegistry;
 import com.mymarz.core.ObservedSource;
 import com.mymarz.core.SourceFailure;
@@ -57,10 +58,34 @@ class SourceStatusTest {
         @Override public Clock withZone(ZoneId zone) { return this; }
     }
 
+    /** A value whose comparison with 5 can fail. */
+    static class Level {
+        public int value;
+        private boolean fails;
+
+        public Level() {}
+
+        Level(int value, boolean fails) {
+            this.value = value;
+            this.fails = fails;
+        }
+
+        @Override
+        public boolean equals(Object other) {
+            if (fails && other instanceof Level level && level.value == 5) throw new IllegalStateException("synthetic");
+            return other instanceof Level level && level.value == value;
+        }
+
+        @Override
+        public int hashCode() { return value; }
+    }
+
     static class Settings {
         volatile int narrow = 3;
         volatile int wide = 3;
         volatile int other = 1;
+        volatile Level first = new Level(4, false);
+        volatile Level second = new Level(4, true);
     }
 
     @TempDir Path dir;
@@ -129,7 +154,7 @@ class SourceStatusTest {
         Field field = Settings.class.getDeclaredField(name);
         field.setAccessible(true);
         registry.register(key, new FieldBinding(bean, "Settings", name, field, new AtomicReference<>(field.get(bean)),
-                int.class, key, uri, false, "", uri, NumericRange.of("", max, int.class, coercer)));
+                field.getType(), key, uri, false, "", uri, NumericRange.of("", max, field.getType(), coercer)));
     }
 
     /** Change the document of both kinds of source. A null means that there is none. */
@@ -254,6 +279,91 @@ class SourceStatusTest {
         assertThat(resolved.pendingSettings()).isZero();
         assertThat(resolved.totals()).extracting(t -> List.of(t.applied(), t.partial(), t.rejected()))
                 .isEqualTo(List.of(1L, 1L, 1L));
+    }
+
+    private static String level(int value) {
+        return "level: '{\"value\":" + value + "}'\nother: " + value + "\n";
+    }
+
+    private List<Integer> levels() {
+        return List.of(bean.first.value, bean.second.value, bean.other);
+    }
+
+    @ParameterizedTest(name = "{0}, field that fails first: {1}")
+    @CsvSource({"file, true", "file, false", "http, true", "http, false", "http with ETag, true", "http with ETag, false"})
+    @DisplayName("a field whose comparison fails is pending, and all fields follow when the change is undone")
+    void failedComparison(String kind, boolean failingFirst) throws Exception {
+        boolean tagged = kind.endsWith("ETag");
+        List<MarzEvent> events = new CopyOnWriteArrayList<>();
+        registry = new MarzRegistry(e -> events.add((MarzEvent) e), coercer);
+        etag = tagged ? "v4" : null;
+        document(level(4));
+        open(kind);
+        bind(failingFirst ? "second" : "first", "level", "");
+        bind(failingFirst ? "first" : "second", "level", "");
+        bind("other", "other", "");
+        bean.other = 4;
+
+        etag = tagged ? "v5" : null;
+        document(level(5));
+        SourceStatus partial = check();
+        assertThat(levels()).containsExactly(5, 4, 5);
+        assertTimes(partial, minute(1), minute(1), minute(1));
+        assertThat(partial.pendingSettings()).isEqualTo(1);
+        assertThat(events).hasSize(3);
+
+        SourceStatus retried = check(); // the document is the same, but it is read again
+        assertThat(retried.pendingSettings()).isEqualTo(1);
+        assertThat(retried.lastChange()).isEqualTo(minute(1));
+
+        etag = tagged ? "v4" : null;
+        document(level(4));
+        SourceStatus undone = check();
+        assertThat(levels()).containsExactly(4, 4, 4);
+        assertTimes(undone, minute(3), minute(3), minute(3));
+        assertThat(undone.pendingSettings()).isZero();
+        assertThat(events).filteredOn(e -> !e.isFailure()).hasSize(4);
+        assertThat(check().lastChange()).as("unchanged").isEqualTo(minute(3));
+
+        etag = tagged ? "v7" : null;
+        document(level(7));
+        SourceStatus last = check();
+        assertThat(levels()).containsExactly(7, 7, 7);
+        assertThat(events).filteredOn(e -> !e.isFailure()).hasSize(7);
+        assertThat(events).filteredOn(MarzEvent::isFailure).hasSize(2);
+        assertThat(last.totals()).extracting(t -> List.of(t.applied(), t.partial(), t.rejected()))
+                .isEqualTo(List.of(5L, 1L, 1L));
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"file", "http", "http with ETag"})
+    @DisplayName("if applying the settings fails as a whole, they are applied again, also if the change is undone")
+    void undoneAfterFailingRegistry(String kind) throws Exception {
+        boolean tagged = kind.endsWith("ETag");
+        AtomicBoolean broken = new AtomicBoolean();
+        registry = new MarzRegistry(e -> { }, coercer) {
+            @Override public Set<String> onSourceChange(String sourceId, Map<String, String> changedKeys) {
+                Set<String> failed = super.onSourceChange(sourceId, changedKeys);
+                if (broken.get()) throw new IllegalStateException();
+                return failed;
+            }
+        };
+        etag = tagged ? "v1" : null;
+        document("other: 1\n");
+        open(kind);
+        bind("other", "other", "");
+
+        broken.set(true);
+        etag = tagged ? "v2" : null;
+        document("other: 2\n");
+        assertThat(check().pendingSettings()).isEqualTo(1);
+        assertThat(bean.other).isEqualTo(2);
+
+        broken.set(false);
+        etag = tagged ? "v1" : null;
+        document("other: 1\n");
+        assertThat(check().pendingSettings()).isZero();
+        assertThat(bean.other).isEqualTo(1);
     }
 
     @Test

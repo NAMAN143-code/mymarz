@@ -182,6 +182,9 @@ public class HttpConfigSource implements ConfigSource, ObservedSource {
                 if (!changedKeys.isEmpty()) {
                     log.debug("HTTP poll detected {} changed key(s) from {}", changedKeys.size(), displayUri);
                     // KAN-98: per-key isolation; retain failed keys for retry.
+                    // Until the registry has returned, any field may have changed: if it throws, all keys are tried again.
+                    pendingKeys = Set.copyOf(changedKeys.keySet());
+                    lastEtag = null;
                     failed = registry.onSourceChange(sourceId(), changedKeys);
                     cachedState = FileConfigSource.advanceCache(previousState, newState, failed);
                     pendingKeys = failed;

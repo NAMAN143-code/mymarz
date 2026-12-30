@@ -10,6 +10,6 @@ public enum ApplyFailure {
     TYPE_MISMATCH,
     /** The value was converted, but is outside the range declared with {@code min} and {@code max}. */
     OUT_OF_RANGE,
-    /** The value was converted, but writing it to the field failed. */
+    /** The value was converted, but writing it to the field failed, or comparing it with the current value. */
     WRITE_FAILED
 }
