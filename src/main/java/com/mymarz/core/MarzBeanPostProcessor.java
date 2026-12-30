@@ -284,20 +284,22 @@ public class MarzBeanPostProcessor implements DestructionAwareBeanPostProcessor,
         List<Object> values = null;
         Object value = null;
         try {
-            record = new RecordBinding(annotation.key(), field.getType(), typeCoercer);
+            record = new RecordBinding(annotation.key(), field.getType(), annotation.source(), typeCoercer);
         } catch (IllegalArgumentException e) {
             throw new IllegalStateException(name + " cannot have the type RECORD: " + e.getMessage() + ".", e);
         }
-        if (!annotation.defaultValue().isEmpty()) {
-            try {
+        boolean hasDefault = !annotation.defaultValue().isEmpty();
+        try {
+            if (hasDefault) {
                 values = record.decode(annotation.defaultValue());
                 value = record.create(values);
-            } catch (MarzTypeException e) {
-                throw new IllegalStateException(name + " has a defaultValue that is not a valid record: " + e.getMessage() + ".", e);
+            } else if (field.get(bean) != null) {
+                value = field.get(bean);
+                values = record.valuesOf(value);
             }
-        } else if (field.get(bean) != null) {
-            value = field.get(bean);
-            values = record.valuesOf(value);
+        } catch (MarzTypeException | MarzRangeException e) {
+            throw new IllegalStateException(name + (hasDefault ? " has a defaultValue" : " has an initializer")
+                    + " that is not a valid record: " + e.getMessage() + ".", e);
         }
 
         ConfigSource source = resolveSource(annotation);
@@ -311,7 +313,7 @@ public class MarzBeanPostProcessor implements DestructionAwareBeanPostProcessor,
                 value = record.create(read);
                 values = read;
             }
-        } catch (MarzTypeException e) {
+        } catch (MarzTypeException | MarzRangeException e) {
             log.warn("The record '{}' in '{}' cannot be used: {}. {}", annotation.key(), Redaction.uri(annotation.source()), e.getMessage(),
                     value != null ? "Using the default" : "The field is null until it can");
         }

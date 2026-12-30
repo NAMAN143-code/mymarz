@@ -2,14 +2,10 @@ package com.mymarz.autoconfigure;
 
 import com.mymarz.annotation.Marz;
 import com.mymarz.annotation.MarzType;
-import com.mymarz.core.ConfigSource;
-import com.mymarz.core.ConfigSourceResolver;
 import com.mymarz.core.MarzEvent;
 import com.mymarz.core.MarzRegistry;
-import com.mymarz.core.SourceStatus;
 import com.mymarz.platform.PlatformAgent;
 import com.mymarz.platform.RegistrationHandler;
-import com.mymarz.source.FileConfigSource;
 import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
@@ -26,7 +22,6 @@ import org.springframework.boot.test.system.OutputCaptureExtension;
 import org.springframework.context.ApplicationContext;
 import org.springframework.context.event.EventListener;
 
-import java.lang.reflect.Method;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
@@ -34,6 +29,9 @@ import java.util.Collections;
 import java.util.List;
 import java.util.concurrent.CopyOnWriteArrayList;
 
+import static com.mymarz.autoconfigure.SourceChecks.check;
+import static com.mymarz.autoconfigure.SourceChecks.status;
+import static com.mymarz.autoconfigure.SourceChecks.stopWatching;
 import static org.assertj.core.api.Assertions.assertThat;
 
 /** A field that takes a map of the document as one record. */
@@ -93,24 +91,6 @@ class RecordFieldTest {
     private void update(ApplicationContext context, String document) throws Exception {
         Files.writeString(file, document);
         check(context);
-    }
-
-    private static void check(ApplicationContext context) throws Exception {
-        Method poll = FileConfigSource.class.getDeclaredMethod("safetyNetPoll");
-        poll.setAccessible(true);
-        for (ConfigSource source : context.getBean(ConfigSourceResolver.class).getAllSources()) poll.invoke(source);
-    }
-
-    /** From now on, the files are only checked by the test. */
-    private static void stopWatching(ApplicationContext context) throws Exception {
-        for (ConfigSource source : context.getBean(ConfigSourceResolver.class).getAllSources()) source.stop();
-        for (Thread thread : Thread.getAllStackTraces().keySet()) {
-            if (thread.getName().startsWith("marz-watcher-")) thread.join(10_000);
-        }
-    }
-
-    private static SourceStatus status(ApplicationContext context) {
-        return context.getBean(ConfigSourceResolver.class).getSourceStatuses().get("file-1");
     }
 
     @ParameterizedTest

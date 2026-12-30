@@ -30,6 +30,8 @@ import java.lang.annotation.Target;
  * initialization callbacks. A constructor or {@code @PostConstruct} method still sees the
  * field initializer, and a value copied there never changes.</p>
  *
+ * <p>Settings that must agree can be bound to one field, see {@link #type()}.</p>
+ *
  * <p>Minimal usage:</p>
  * <pre>
  * &#64;Marz(key = "feature.dark-mode.enabled")
@@ -132,6 +134,18 @@ public @interface Marz {
      * </pre>
      *
      * <p>JSON text is accepted too, in the document and as {@link #defaultValue()}. The other types have no effect.</p>
+     *
+     * <p>A component can have this annotation itself, to take another setting of the same source. Its {@link #key()},
+     * {@link #min()}, {@link #max()} and {@link #sensitive()} are used. The {@link #source()} and the
+     * {@link #defaultValue()} belong to the field. {@link #key()} of the field is then the name of the record in events
+     * and logs, and all settings of the record have to be in the document.</p>
+     *
+     * <pre>
+     * record Limits(&#64;Marz(key = "quota.min") int min, &#64;Marz(key = "burst.max") int max) {}
+     *
+     * &#64;Marz(key = "limits", type = MarzType.RECORD)
+     * private volatile Limits limits;
+     * </pre>
      *
      * @return the type hint (default: INFERRED)
      */

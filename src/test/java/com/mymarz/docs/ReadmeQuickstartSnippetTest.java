@@ -130,6 +130,21 @@ class ReadmeQuickstartSnippetTest {
                 .isNotEmpty();
     }
 
+    @Test
+    @DisplayName("lint accepts @Marz on record components, but still checks the field after them")
+    void lint_recordComponents() {
+        List<String> doc = List.of(
+                "```java",
+                "record Limits(@Marz(key = \"a\") int min, @Marz(key = \"b\") int max) {",
+                "    Limits {",
+                "    }",
+                "}",
+                "@Marz(key = \"limits\", type = MarzType.RECORD)",
+                "private Limits limits;",
+                "```");
+        assertThat(scanForNonVolatileMarzFields(doc)).containsExactly("line 7: private Limits limits;");
+    }
+
     /**
      * Scan markdown for {@code @Marz} examples and return any whose annotated field is
      * not declared {@code volatile}. Robust to: package-private (no access modifier)
@@ -151,6 +166,9 @@ class ReadmeQuickstartSnippetTest {
             if (!inJava || !trimmed.contains("@Marz(")) {
                 continue;
             }
+
+            // A record component is final. The field that holds the record is still checked.
+            if (trimmed.matches("(\\w+ )*record \\w+\\(.*")) continue;
 
             // Skip past the (possibly multi-line) @Marz(...) annotation via paren depth.
             int depth = 0;

@@ -143,6 +143,7 @@ public class MarzRegistry {
      */
     private void shareSensitivity(Registration added) {
         if (added.binding.sensitive()) markSensitive(added.binding.sourceId(), added.binding.key());
+        if (added.record != null) added.record.sensitiveKeys().forEach(key -> markSensitive(added.binding.sourceId(), key));
         for (String key : added.keys) {
             if (holders(added.binding.sourceId(), key).anyMatch(r -> r.sensitiveKeys.contains(key))) {
                 markSensitive(added.binding.sourceId(), key);
@@ -300,6 +301,8 @@ public class MarzRegistry {
             }
             if (values.equals(registration.values)) return false;
             created = registration.record.create(values);
+        } catch (MarzRangeException e) {
+            throw new ApplyException(ApplyFailure.OUT_OF_RANGE, e);
         } catch (MarzTypeException e) {
             throw new ApplyException(ApplyFailure.TYPE_MISMATCH, e);
         }

@@ -25,6 +25,7 @@ import java.nio.file.StandardCopyOption;
 import java.time.Duration;
 import java.util.List;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
@@ -61,9 +62,39 @@ class RecordsTest {
         }
     }
 
+    record Limits(@Marz(key = "quota.min") int min, @Marz(key = "burst.max", max = "1000", sensitive = true) int max) {
+        Limits {
+            if (min > max) throw new IllegalArgumentException("min is greater than max");
+        }
+    }
+
+    static class Quota {
+        @Marz(key = "limits", type = MarzType.RECORD)
+        volatile Limits limits;
+        @Marz(key = "burst.max")
+        volatile int single;
+        @Marz(key = "marker")
+        volatile int marker;
+        final List<MarzEvent> changes = new CopyOnWriteArrayList<>();
+
+        @EventListener
+        void onChange(MarzEvent event) {
+            if (event.getKey().equals("limits") && !event.isFailure()) changes.add(event);
+        }
+
+        String text() {
+            Limits current = limits;
+            return current == null ? "none" : current.min + "," + current.max;
+        }
+    }
+
     @EnableAutoConfiguration
     @Import(Requests.class)
     static class App {}
+
+    @EnableAutoConfiguration
+    @Import(Quota.class)
+    static class MappedApp {}
 
     private interface Publisher {
         void publish(String document) throws IOException;
@@ -120,16 +151,77 @@ class RecordsTest {
         }
     }
 
+    @Test
+    @DisplayName("settings in different places of a YAML file are one record")
+    void mappedFile() throws IOException {
+        write(settings(1, 10, 1));
+        mapped("file://" + FILE, RecordsTest::write, () -> { });
+    }
+
+    @Test
+    @DisplayName("settings in different places of a response are one record, also with 304 responses")
+    void mappedHttp() throws IOException {
+        try (Server server = new Server(json(settings(1, 10, 1)))) {
+            mapped(server.uri, yaml -> server.document = json(yaml), () -> eventually(() -> assertThat(server.notModified).hasPositiveValue()));
+        }
+    }
+
+    private static String settings(int min, int max, int marker) {
+        return "quota.min: " + min + "\nburst.max: " + max + "\nmarker: " + marker + "\n";
+    }
+
+    private static String json(String yaml) {
+        return "{" + yaml.strip().replaceAll("(?m)^([a-z.]+):", "\"$1\":").replace("\n", ",") + "}";
+    }
+
+    private static void mapped(String source, Publisher publisher, Runnable unchangedCheck) throws IOException {
+        try (var context = run(source, MappedApp.class)) {
+            Quota quota = context.getBean(Quota.class);
+            assertThat(quota.text()).isEqualTo("1,10");
+            Limits captured = quota.limits;
+
+            publisher.publish(settings(1, 12, 2));
+            eventually(() -> assertThat(quota.text()).isEqualTo("1,12"));
+            assertThat(captured.max).as("read before the change").isEqualTo(10);
+            Limits published = quota.limits;
+
+            publisher.publish(settings(20, 12, 3));
+            eventually(() -> assertThat(quota.marker).isEqualTo(3));
+            publisher.publish("quota.min: 20\nmarker: 4\n");
+            eventually(() -> assertThat(quota.marker).isEqualTo(4));
+            publisher.publish(settings(1, 12, 5));
+            eventually(() -> assertThat(quota.marker).isEqualTo(5));
+            assertThat(quota.limits).as("the last valid record").isSameAs(published);
+
+            publisher.publish(settings(20, 30, 6));
+            eventually(() -> assertThat(quota.text()).isEqualTo("20,30"));
+            eventually(() -> assertThat(quota.single).isEqualTo(30));
+            eventually(() -> assertThat(quota.changes).hasSize(2));
+            unchangedCheck.run();
+            assertThat(quota.changes).hasSize(2);
+            assertThat(quota.changes).allSatisfy(event -> assertThat(event.getNewValue()).isEqualTo("***"));
+        }
+    }
+
     private static final class Server implements AutoCloseable {
         private final HttpServer server = HttpServer.create(new InetSocketAddress(InetAddress.getLoopbackAddress(), 0), 0);
         private final String uri;
         private volatile String document;
+        private final AtomicInteger notModified = new AtomicInteger();
 
         Server(String document) throws IOException {
             this.document = document;
             server.createContext("/", exchange -> {
-                byte[] body = this.document.getBytes(StandardCharsets.UTF_8);
+                String current = this.document;
+                byte[] body = current.getBytes(StandardCharsets.UTF_8);
+                String tag = "\"" + Integer.toHexString(current.hashCode()) + "\"";
                 try (exchange) {
+                    if (tag.equals(exchange.getRequestHeaders().getFirst("If-None-Match"))) {
+                        exchange.sendResponseHeaders(304, -1);
+                        notModified.incrementAndGet();
+                        return;
+                    }
+                    exchange.getResponseHeaders().set("ETag", tag);
                     exchange.sendResponseHeaders(200, body.length);
                     exchange.getResponseBody().write(body);
                 }

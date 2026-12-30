@@ -16,7 +16,7 @@ import java.util.Set;
 /**
  * Reports {@code @Marz} fields that cannot be bound as compiler errors, so that they are found before
  * the application starts. A field must be {@code volatile}, and neither {@code static} nor {@code final}.
- * Any access modifier is accepted.
+ * Any access modifier is accepted. The components of a record can have the annotation too.
  *
  * <p>The processor is optional. It is packaged in a separate JAR with the classifier {@code processor},
  * and runs only in builds that put this JAR on the annotation processor path. It only reads
@@ -49,9 +49,10 @@ public final class MarzFieldProcessor extends AbstractProcessor {
 
     private void check(VariableElement field) {
         ElementKind owner = field.getEnclosingElement().getKind();
-        if (owner.isInterface() || owner == ElementKind.RECORD) {
-            // Their fields are implicitly final, so there is no modifier to remove.
-            error(field, "must be declared in a class.", "Fields of records and interfaces are always final.");
+        if (owner == ElementKind.RECORD && !field.getModifiers().contains(Modifier.STATIC)) return; // a component
+        if (owner.isInterface()) {
+            // Its fields are implicitly final, so there is no modifier to remove.
+            error(field, "must be declared in a class.", "Fields of interfaces are always final.");
             return;
         }
         Set<Modifier> modifiers = field.getModifiers();

@@ -261,7 +261,7 @@ A document either replaces the whole record, once, or does not change it. All va
 | Values for which the constructor throws an exception | The same. Use this to check values against each other. |
 | Nothing with this key | As for any [removed key](#default-values--removed-keys): the `defaultValue` if there is one, else the record stays. An empty map or `null` is not a removal, but an invalid record. |
 
-- **At startup**, a record that is missing or invalid is replaced by the `defaultValue`, else by the field initializer. Without either, the field is `null` until a document has a valid record, and your code has to expect that. A `defaultValue` that is not a complete, valid record stops the startup.
+- **At startup**, a record that is missing or invalid is replaced by the `defaultValue`, else by the field initializer. Without either, the field is `null` until a document has a valid record, and your code has to expect that. A `defaultValue` or an initializer that is not a complete, valid record stops the startup.
 - **Components** can be `String`, `boolean`, `int`, `long` and `double`, or their wrappers. All of them are required. Other entries in the map are ignored.
 - **Notation**: a YAML or JSON map, dotted keys such as `bounds.min=1` in a `.properties` file, or JSON text in one value: `bounds: '{"min": 1, "max": 5}'`. If a document has the same component in two of these forms, the record is rejected.
 - **Events and logs** name the record but have no values: `getOldValue()` and `getNewValue()` return `null`, or `***` if the record is masked. Read the field instead.
@@ -269,6 +269,35 @@ A document either replaces the whole record, once, or does not change it. All va
 - The default of a record is never written to a file, and the platform cannot change a record.
 
 **From JSON text to a map:** a field with a record type and without `type = MarzType.RECORD` accepts only JSON text, as before. Add the type first: it accepts both forms, so you can change the document at any time afterwards. Jackson annotations on the record are not used any more, and the components are limited to the types above.
+
+#### Settings without a common parent
+
+If the settings are in different places of a document, name the setting of each component. The document stays as it is:
+
+```yaml
+quota: {min: 1}
+burst: {max: 10}
+```
+
+```java
+record Limits(@Marz(key = "quota.min", min = "0") int min, @Marz(key = "burst.max") int max) {
+    Limits {
+        if (min > max) throw new IllegalArgumentException("min is greater than max");
+    }
+}
+
+@Marz(key = "limits", type = MarzType.RECORD, defaultValue = "{\"min\": 1, \"max\": 10}")
+private volatile Limits limits;
+```
+
+Everything above applies, with these differences:
+
+- The key of the field, here `limits`, is only the name of the record in events, logs and platform reports. It is not looked up in the document. In a `defaultValue`, use the names of the components.
+- **All settings have to be in the document.** If one or all of them are missing, the record stays as it is and counts as pending. The `defaultValue` is used at startup only.
+- `key`, `min`, `max` and `sensitive` of a component are used. A value outside the range is rejected like any other invalid value.
+- All settings come from the source of the field. A component that declares another `source`, or a `defaultValue` of its own, stops the startup.
+
+**From separate fields to a record:** replace the fields, such as `@Marz(key = "quota.min") volatile int min`, with one field as above, and read it once per operation. Fields that are bound to one of the settings elsewhere can stay, but are updated on their own. **To go back**, restore the separate fields. The document needs no change in either direction.
 
 ### Supported Config Sources
 
