@@ -10,7 +10,9 @@ import io.micrometer.core.instrument.FunctionTimer;
 import io.micrometer.core.instrument.Gauge;
 import io.micrometer.core.instrument.Meter;
 import io.micrometer.core.instrument.MeterRegistry;
+import io.micrometer.core.instrument.Tags;
 import io.micrometer.core.instrument.TimeGauge;
+import io.micrometer.core.instrument.composite.CompositeMeterRegistry;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.DisposableBean;
@@ -19,8 +21,11 @@ import org.springframework.beans.factory.SmartInitializingSingleton;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
+import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.TimeUnit;
 import java.util.function.Function;
 import java.util.function.Supplier;
@@ -35,7 +40,9 @@ import java.util.stream.Stream;
  * checked or a field is updated, and reading a meter never checks a source. The only tags are the transport and the
  * outcome, so the number of meters does not depend on the number of sources.</p>
  *
- * <p>If a registry fails, the application starts without these meters. They are removed when the context is closed.</p>
+ * <p>A registry gets all of these meters or none. If it already has one of them, from the application or from another
+ * context, or if it fails, those that were added are removed, and the application starts without them. The meters are
+ * removed when the context is closed. A meter that this context has not added is never changed or removed.</p>
  *
  * @since 0.1.3
  */
@@ -43,11 +50,10 @@ public class SourceMetrics implements SmartInitializingSingleton, DisposableBean
 
     private static final Logger log = LoggerFactory.getLogger(SourceMetrics.class);
 
-    private static final String CHECKS = "marz.source.checks";
-
     private final ConfigSourceResolver sources;
     private final Supplier<List<MeterRegistry>> registries;
-    private final List<Runnable> removals = new ArrayList<>();
+    /** The meters that this context has added, by registry. */
+    private final Map<MeterRegistry, List<Definition>> added = new IdentityHashMap<>();
 
     /** @param registries looked up once, when all beans have been created */
     public SourceMetrics(ConfigSourceResolver sources, Supplier<List<MeterRegistry>> registries) {
@@ -55,16 +61,18 @@ public class SourceMetrics implements SmartInitializingSingleton, DisposableBean
         this.registries = registries;
     }
 
+    /** @param register adds the meter to a registry, or returns the one that has the same name and tags */
+    private record Definition(Meter.Id id, Function<MeterRegistry, Meter> register) {}
+
     @Override
     public void afterSingletonsInstantiated() {
+        List<Definition> definitions = definitions();
         for (MeterRegistry registry : registries.get()) {
             try {
-                if (registry.find(CHECKS).meter() != null) {
-                    log.info("Another application context publishes its config source metrics to the same registry. "
-                            + "Those of this context are left out.");
-                    continue;
+                if (!register(registry, definitions)) {
+                    log.info("The registry already has a meter with the name and tags of a config source meter, from the application "
+                            + "or from another application context. The config source metrics of this context are left out.");
                 }
-                register(registry);
             } catch (RuntimeException e) {
                 log.warn("Config source metrics are not available: {}", Redaction.cause(e));
             }
@@ -73,47 +81,88 @@ public class SourceMetrics implements SmartInitializingSingleton, DisposableBean
 
     @Override
     public void destroy() {
-        removals.forEach(Runnable::run);
-        removals.clear();
+        added.forEach((registry, definitions) -> definitions.forEach(d -> remove(registry, d.id)));
+        added.clear();
     }
 
-    private void register(MeterRegistry registry) {
-        for (Transport transport : Transport.values()) {
-            String tag = transport.name().toLowerCase(Locale.ROOT);
-            checks(registry, transport, tag, "valid", Totals::validChecks, Totals::validCheckTime);
-            checks(registry, transport, tag, "failed", Totals::failedChecks, Totals::failedCheckTime);
-            updates(registry, transport, tag, "applied", Totals::applied);
-            updates(registry, transport, tag, "partial", Totals::partial);
-            updates(registry, transport, tag, "rejected", Totals::rejected);
-            keep(registry, Gauge.builder("marz.source.failing", sources,
-                            s -> select(s, transport).filter(SourceStatus::isFailing).count())
-                    .description("Config sources whose last check failed").baseUnit("sources")
-                    .tag("transport", tag).register(registry));
-            keep(registry, Gauge.builder("marz.source.pending", sources,
-                            s -> select(s, transport).mapToInt(SourceStatus::pendingSettings).sum())
-                    .description("Settings whose last value was rejected by a field").baseUnit("settings")
-                    .tag("transport", tag).register(registry));
-            keep(registry, TimeGauge.builder("marz.source.age", sources, TimeUnit.SECONDS, oldestSuccess(transport))
-                    .description("The longest time since a config source was last found valid")
-                    .tag("transport", tag).register(registry));
+    /** @return false, without any change to the registry, if it already has one of the meters */
+    private boolean register(MeterRegistry registry, List<Definition> definitions) {
+        if (definitions.stream().anyMatch(d -> contains(registry, d.id))) return false;
+        // A filter of the registry can give a meter another name, under which there is one already.
+        Set<Meter> existing = Set.copyOf(registry.getMeters());
+        List<Definition> own = new ArrayList<>();
+        boolean complete = false;
+        try {
+            for (Definition definition : definitions) {
+                own.add(definition); // before the call, which can fail after adding the meter to a part of a composite
+                if (existing.contains(definition.register.apply(registry))) {
+                    own.remove(definition);
+                    return false;
+                }
+            }
+            complete = true;
+            added.put(registry, own);
+            return true;
+        } finally {
+            if (!complete) own.forEach(d -> remove(registry, d.id));
         }
     }
 
-    private void checks(MeterRegistry registry, Transport transport, String tag, String outcome,
-                        ToLongFunction<Totals> count, Function<Totals, Duration> time) {
-        keep(registry, FunctionTimer.builder(CHECKS, sources,
+    /** Also looks into the parts of a composite registry, because it shares its meters with them. */
+    private static boolean contains(MeterRegistry registry, Meter.Id id) {
+        return registry.find(id.getName()).tags(id.getTags()).meter() != null
+                || registry instanceof CompositeMeterRegistry composite
+                && composite.getRegistries().stream().anyMatch(part -> contains(part, id));
+    }
+
+    /** Never fails. A composite registry stops at the first part that fails, so its parts are asked again one by one. */
+    private static void remove(MeterRegistry registry, Meter.Id id) {
+        try {
+            registry.removeByPreFilterId(id);
+        } catch (RuntimeException e) {
+            log.warn("The meter {} could not be removed cleanly: {}", id.getName(), Redaction.cause(e));
+        }
+        if (registry instanceof CompositeMeterRegistry composite) composite.getRegistries().forEach(part -> remove(part, id));
+    }
+
+    private List<Definition> definitions() {
+        List<Definition> all = new ArrayList<>();
+        for (Transport transport : Transport.values()) {
+            Tags tag = Tags.of("transport", transport.name().toLowerCase(Locale.ROOT));
+            all.add(checks(transport, tag.and("outcome", "valid"), Totals::validChecks, Totals::validCheckTime));
+            all.add(checks(transport, tag.and("outcome", "failed"), Totals::failedChecks, Totals::failedCheckTime));
+            all.add(updates(transport, tag.and("outcome", "applied"), Totals::applied));
+            all.add(updates(transport, tag.and("outcome", "partial"), Totals::partial));
+            all.add(updates(transport, tag.and("outcome", "rejected"), Totals::rejected));
+            all.add(define("marz.source.failing", tag, Meter.Type.GAUGE, name -> Gauge.builder(name, sources,
+                            s -> select(s, transport).filter(SourceStatus::isFailing).count())
+                    .description("Config sources whose last check failed").baseUnit("sources").tags(tag)::register));
+            all.add(define("marz.source.pending", tag, Meter.Type.GAUGE, name -> Gauge.builder(name, sources,
+                            s -> select(s, transport).mapToInt(SourceStatus::pendingSettings).sum())
+                    .description("Settings whose last value was rejected by a field").baseUnit("settings").tags(tag)::register));
+            all.add(define("marz.source.age", tag, Meter.Type.GAUGE, name -> TimeGauge.builder(name, sources, TimeUnit.SECONDS, oldestSuccess(transport))
+                    .description("The longest time since a config source was last found valid").tags(tag)::register));
+        }
+        return all;
+    }
+
+    private Definition checks(Transport transport, Tags tags, ToLongFunction<Totals> count, Function<Totals, Duration> time) {
+        return define("marz.source.checks", tags, Meter.Type.TIMER, name -> FunctionTimer.builder(name, sources,
                         s -> select(s, transport).map(SourceStatus::totals).mapToLong(count).sum(),
                         s -> select(s, transport).map(SourceStatus::totals).map(time).mapToLong(Duration::toNanos).sum(),
                         TimeUnit.NANOSECONDS)
-                .description("Checks of the config sources, and the time to read the source")
-                .tag("transport", tag).tag("outcome", outcome).register(registry));
+                .description("Checks of the config sources, and the time to read the source").tags(tags)::register);
     }
 
-    private void updates(MeterRegistry registry, Transport transport, String tag, String outcome, ToLongFunction<Totals> count) {
-        keep(registry, FunctionCounter.builder("marz.source.updates", sources,
+    private Definition updates(Transport transport, Tags tags, ToLongFunction<Totals> count) {
+        return define("marz.source.updates", tags, Meter.Type.COUNTER, name -> FunctionCounter.builder(name, sources,
                         s -> select(s, transport).map(SourceStatus::totals).mapToLong(count).sum())
-                .description("Settings that a check of a running application tried to change").baseUnit("settings")
-                .tag("transport", tag).tag("outcome", outcome).register(registry));
+                .description("Settings that a check of a running application tried to change").baseUnit("settings").tags(tags)::register);
+    }
+
+    /** Only the name and the tags identify a meter, so the ID that is used to find it needs no unit or description. */
+    private static Definition define(String name, Tags tags, Meter.Type type, Function<String, Function<MeterRegistry, Meter>> meter) {
+        return new Definition(new Meter.Id(name, tags, null, null, type), meter.apply(name));
     }
 
     /** Not a number if no source has ever been valid. */
@@ -127,9 +176,5 @@ public class SourceMetrics implements SmartInitializingSingleton, DisposableBean
 
     private static Stream<SourceStatus> select(ConfigSourceResolver sources, Transport transport) {
         return sources.getSourceStatuses().values().stream().filter(s -> s.transport() == transport);
-    }
-
-    private void keep(MeterRegistry registry, Meter meter) {
-        removals.add(() -> registry.remove(meter));
     }
 }

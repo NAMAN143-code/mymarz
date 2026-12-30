@@ -341,7 +341,7 @@ The starter does not add either library. Without them, these settings have no ef
 
 **Health** shows the status of each source by name. It is `UP`, or `DEGRADED` when the last check of a source failed or a setting is pending. It is never `DOWN`, because the application still has its last accepted settings. By default, Spring Boot leaves `DEGRADED` out of the overall status and answers with HTTP status 200, and the liveness and readiness groups do not contain `marzSources`. If you want a degraded source to count, set `management.endpoint.health.status.order`.
 
-**Metrics** need a `MeterRegistry` bean. Actuator creates one, or you declare your own.
+**Metrics** need a `MeterRegistry` bean. Actuator creates one, or you declare your own. A registry gets all of these meters or none: if it already has one with the same name and tags, from your application or from another application context, it stays as it is, and the log says that the metrics are left out.
 
 | Meter | Unit | Tags |
 |-------|------|------|

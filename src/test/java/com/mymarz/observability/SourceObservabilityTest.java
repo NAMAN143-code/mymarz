@@ -5,15 +5,22 @@ import com.mymarz.autoconfigure.MarzAutoConfiguration;
 import com.mymarz.core.ConfigSource;
 import com.mymarz.core.ConfigSourceResolver;
 import com.mymarz.source.FileConfigSource;
+import io.micrometer.core.instrument.Clock;
+import io.micrometer.core.instrument.Counter;
+import io.micrometer.core.instrument.Gauge;
 import io.micrometer.core.instrument.Meter;
 import io.micrometer.core.instrument.MeterRegistry;
 import io.micrometer.core.instrument.Tag;
 import io.micrometer.core.instrument.composite.CompositeMeterRegistry;
+import io.micrometer.core.instrument.config.MeterFilter;
 import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
+import org.awaitility.Awaitility;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.boot.actuate.health.Health;
 import org.springframework.boot.actuate.health.HealthIndicator;
 import org.springframework.boot.actuate.health.SimpleStatusAggregator;
@@ -28,6 +35,8 @@ import java.io.IOException;
 import java.lang.reflect.Method;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.StandardCopyOption;
+import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.TimeUnit;
@@ -42,8 +51,10 @@ class SourceObservabilityTest {
     /** A value whose comparison would be application code. */
     record Limit(int value) {
         static final AtomicInteger COMPARISONS = new AtomicInteger();
+        static volatile Limit failing;
         @Override public boolean equals(Object other) {
             COMPARISONS.incrementAndGet();
+            if (this == failing) throw new IllegalStateException("synthetic");
             return other instanceof Limit limit && limit.value == value;
         }
         @Override public int hashCode() { return value; }
@@ -208,6 +219,132 @@ class SourceObservabilityTest {
             });
             assertThat(marzMeters(shared)).isEmpty();
         }
+    }
+
+    private static double pending(MeterRegistry registry, String transport) {
+        return registry.get("marz.source.pending").tags("transport", transport).gauge().value();
+    }
+
+    /** What an application publishes under one of the names. */
+    private static Meter applicationMeter(MeterRegistry registry, String kind) {
+        return kind.equals("gauge")
+                ? Gauge.builder("marz.source.pending", () -> 42).tag("transport", "http").register(registry)
+                : Counter.builder("marz.source.pending").tag("transport", "http").register(registry);
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"gauge", "counter"})
+    @DisplayName("a meter of the application is neither used nor removed, and another registry gets all meters")
+    void applicationMeterStays(String kind) {
+        SimpleMeterRegistry used = new SimpleMeterRegistry();
+        SimpleMeterRegistry free = new SimpleMeterRegistry();
+        Meter own = applicationMeter(used, kind);
+        for (int i = 0; i < 2; i++) {
+            runner.withBean("used", MeterRegistry.class, () -> used, d -> d.setDestroyMethodName(""))
+                    .withBean("free", MeterRegistry.class, () -> free, d -> d.setDestroyMethodName("")).run(context -> {
+                        assertThat(context).hasNotFailed();
+                        assertThat(used.getMeters()).containsExactly(own);
+                        assertThat(marzMeters(free)).hasSize(24);
+                        assertThat(pending(free, "http")).isZero();
+                    });
+            assertThat(used.getMeters()).containsExactly(own);
+            assertThat(marzMeters(free)).isEmpty();
+        }
+        used.remove(own);
+        runner.withBean("used", MeterRegistry.class, () -> used, d -> d.setDestroyMethodName(""))
+                .run(context -> assertThat(marzMeters(used)).hasSize(24));
+    }
+
+    @Test
+    @DisplayName("a meter of the application is also found in a part of a composite registry, and with other names from a filter")
+    void applicationMeterStaysBehindCompositeAndFilter() {
+        SimpleMeterRegistry part = new SimpleMeterRegistry();
+        part.config().commonTags("region", "a");
+        Meter inPart = applicationMeter(part, "gauge");
+        CompositeMeterRegistry composite = new CompositeMeterRegistry(Clock.SYSTEM, List.of(part));
+
+        SimpleMeterRegistry renaming = new SimpleMeterRegistry();
+        renaming.config().meterFilter(new MeterFilter() {
+            @Override public Meter.Id map(Meter.Id id) { return id.withName("app." + id.getName()); }
+        });
+        Meter renamed = applicationMeter(renaming, "gauge");
+
+        for (MeterRegistry registry : List.of(composite, renaming)) {
+            runner.withBean("registry", MeterRegistry.class, () -> registry, d -> d.setDestroyMethodName(""))
+                    .run(context -> assertThat(context).hasNotFailed());
+        }
+        assertThat(composite.getMeters()).isEmpty();
+        assertThat(part.getMeters()).containsExactly(inPart);
+        assertThat(renaming.getMeters()).containsExactly(renamed);
+    }
+
+    @ParameterizedTest(name = "composite: {0}")
+    @ValueSource(booleans = {true, false})
+    @DisplayName("if one meter cannot be added or removed, all others are removed, and the next context publishes its own")
+    void failureDuringRegistrationOrRemoval(boolean composite) {
+        SimpleMeterRegistry first = new SimpleMeterRegistry();
+        SimpleMeterRegistry second = new SimpleMeterRegistry();
+        AtomicInteger added = new AtomicInteger();
+        AtomicInteger removed = new AtomicInteger();
+        (composite ? second : first).config()
+                .onMeterAdded(meter -> { if (added.incrementAndGet() == 4) throw new IllegalStateException("synthetic"); })
+                .onMeterRemoved(meter -> { if (removed.incrementAndGet() == 5) throw new IllegalStateException("synthetic"); });
+        MeterRegistry registry = composite ? new CompositeMeterRegistry(Clock.SYSTEM, List.of(first, second)) : first;
+        Counter other = Counter.builder("other").register(first);
+        added.set(0);
+        ApplicationContextRunner sharing = runner.withBean("registry", MeterRegistry.class, () -> registry, d -> d.setDestroyMethodName(""));
+
+        sharing.run(context -> {
+            assertThat(context).as("the fourth meter cannot be added").hasNotFailed();
+            assertThat(marzMeters(registry)).isEmpty();
+            assertThat(marzMeters(first)).isEmpty();
+            assertThat(marzMeters(second)).isEmpty();
+        });
+        for (int i = 0; i < 2; i++) {
+            sharing.run(context -> {
+                assertThat(marzMeters(registry)).hasSize(24);
+                assertThat(checks(registry, "valid")).as("of this context").isPositive();
+            });
+            assertThat(removed.get()).as("a removal has failed").isGreaterThanOrEqualTo(5);
+            assertThat(marzMeters(registry)).isEmpty();
+            assertThat(marzMeters(first)).isEmpty();
+            assertThat(marzMeters(second)).isEmpty();
+        }
+        assertThat(first.getMeters()).containsExactly(other);
+    }
+
+    @Test
+    @DisplayName("with a running watcher, an undone change reaches the field that had accepted it, and the meters say so")
+    void undoneChangeWithWatcher() throws Exception {
+        Files.writeString(file, "object-marker: '{\"value\": 4}'\nother: 4\n");
+        runner.withBean(SimpleMeterRegistry.class).withPropertyValues("marz.health.enabled=true").run(context -> {
+            MeterRegistry registry = context.getBean(MeterRegistry.class);
+            HealthIndicator health = context.getBean(HealthIndicator.class);
+            Settings settings = context.getBean(Settings.class);
+            double loaded = checks(registry, "valid");
+            Awaitility.await().atMost(30, TimeUnit.SECONDS).until(() -> checks(registry, "valid") > loaded || loaded > 1);
+            Limit.failing = settings.sameObject;
+            try {
+                replace("object-marker: '{\"value\": 5}'\nother: 5\n");
+                Awaitility.await().atMost(30, TimeUnit.SECONDS).until(() -> updates(registry, "partial") == 1);
+                assertThat(List.of(settings.object.value, settings.sameObject.value, settings.other)).containsExactly(5, 4, 5);
+                assertThat(gauge(registry, "marz.source.pending")).isEqualTo(1);
+                assertThat(health.health().getStatus()).isEqualTo(SourceHealthIndicator.DEGRADED);
+                assertThat(detail(health.health(), "lastChange")).isNotNull();
+            } finally {
+                Limit.failing = null;
+            }
+            replace("object-marker: '{\"value\": 4}'\nother: 4\n");
+            Awaitility.await().atMost(30, TimeUnit.SECONDS).until(() -> gauge(registry, "marz.source.pending") == 0);
+            assertThat(List.of(settings.object.value, settings.sameObject.value, settings.other)).containsExactly(4, 4, 4);
+            assertThat(updates(registry, "partial")).isEqualTo(1);
+            assertThat(health.health().getStatus()).isEqualTo(Status.UP);
+        });
+    }
+
+    /** Replace the file at once, so that the watcher never sees a part of it. */
+    private void replace(String content) throws IOException {
+        Files.move(Files.writeString(dir.resolve("next.yml"), content), file, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
     }
 
     @Test
