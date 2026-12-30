@@ -20,6 +20,7 @@ import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.boot.actuate.health.Health;
 import org.springframework.boot.actuate.health.HealthIndicator;
@@ -276,6 +277,169 @@ class SourceObservabilityTest {
         assertThat(composite.getMeters()).isEmpty();
         assertThat(part.getMeters()).containsExactly(inPart);
         assertThat(renaming.getMeters()).containsExactly(renamed);
+    }
+
+    /** Another name or other tags for the config source meters. */
+    private static MeterFilter filter(String kind) {
+        return switch (kind) {
+            case "tag" -> MeterFilter.renameTag("marz.source", "transport", "app_transport");
+            case "prefix" -> new MeterFilter() {
+                @Override public Meter.Id map(Meter.Id id) { return id.getName().startsWith("marz.") ? id.withName("app." + id.getName()) : id; }
+            };
+            default -> new MeterFilter() {
+                @Override public Meter.Id map(Meter.Id id) { return id.getName().equals("marz.source.pending") ? id.withName("settings.waiting") : id; }
+            };
+        };
+    }
+
+    private ApplicationContextRunner sharing(MeterRegistry registry) {
+        return runner.withBean("registry", MeterRegistry.class, () -> registry, d -> d.setDestroyMethodName(""));
+    }
+
+    @ParameterizedTest
+    @CsvSource({"tag,counter", "tag,gauge", "prefix,counter", "prefix,gauge", "name,counter", "name,gauge"})
+    @DisplayName("a filter that changes names or tags does not hide a meter of the application, also not in a part of a composite registry")
+    void applicationMeterStaysBehindFilter(String filter, String kind) {
+        for (boolean composite : new boolean[] {false, true}) {
+            SimpleMeterRegistry filtered = new SimpleMeterRegistry();
+            filtered.config().meterFilter(filter(filter));
+            Meter own = applicationMeter(filtered, kind);
+            if (own instanceof Counter counter) counter.increment(42);
+            SimpleMeterRegistry first = new SimpleMeterRegistry();
+            SimpleMeterRegistry last = new SimpleMeterRegistry();
+            MeterRegistry registry = composite ? new CompositeMeterRegistry(Clock.SYSTEM, List.of(first, filtered, last)) : filtered;
+            sharing(registry).run(context -> {
+                assertThat(context).hasNotFailed().hasSingleBean(SourceMetrics.class);
+                assertOnly(filtered, own);
+                assertThat(first.getMeters()).isEmpty();
+                assertThat(last.getMeters()).isEmpty();
+            });
+            assertOnly(filtered, own);
+            assertThat(own.measure().iterator().next().getValue()).isEqualTo(42);
+            if (composite) assertThat(registry.getMeters()).isEmpty();
+        }
+    }
+
+    /** Meters are equal if their names and tags are, so this compares the instances. */
+    private static void assertOnly(MeterRegistry registry, Meter meter) {
+        assertThat(registry.getMeters()).singleElement().isSameAs(meter);
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"tag", "prefix", "name"})
+    @DisplayName("with a filter in a composite registry or in its parts, all meters are published and removed")
+    void filtersWithoutApplicationMeter(String kind) {
+        for (int filtered = 0; filtered < 3; filtered++) {
+            SimpleMeterRegistry first = new SimpleMeterRegistry();
+            SimpleMeterRegistry second = new SimpleMeterRegistry();
+            CompositeMeterRegistry inner = new CompositeMeterRegistry(Clock.SYSTEM, List.of(second));
+            CompositeMeterRegistry registry = new CompositeMeterRegistry(Clock.SYSTEM, List.of(first, inner));
+            if (filtered != 0) registry.config().meterFilter(filter(kind));
+            if (filtered != 1) second.config().meterFilter(filter(kind));
+            for (int i = 0; i < 2; i++) {
+                sharing(registry).run(context -> {
+                    assertThat(registry.getMeters()).hasSize(24);
+                    assertThat(first.getMeters()).hasSize(24);
+                    assertThat(second.getMeters()).hasSize(24);
+                });
+                assertThat(registry.getMeters()).isEmpty();
+                assertThat(first.getMeters()).isEmpty();
+                assertThat(second.getMeters()).isEmpty();
+            }
+        }
+    }
+
+    @Test
+    @DisplayName("a registry that denies the meters does not keep the others from getting them")
+    void deniedMeters() {
+        SimpleMeterRegistry denying = new SimpleMeterRegistry();
+        denying.config().meterFilter(MeterFilter.denyNameStartsWith("marz"));
+        SimpleMeterRegistry other = new SimpleMeterRegistry();
+        sharing(new CompositeMeterRegistry(Clock.SYSTEM, List.of(denying, other))).run(context -> {
+            assertThat(denying.getMeters()).isEmpty();
+            assertThat(other.getMeters()).hasSize(24);
+        });
+        assertThat(other.getMeters()).isEmpty();
+
+        CompositeMeterRegistry denyingComposite = new CompositeMeterRegistry(Clock.SYSTEM, List.of(other));
+        denyingComposite.config().meterFilter(MeterFilter.denyNameStartsWith("marz"));
+        sharing(denyingComposite).run(context -> {
+            assertThat(denyingComposite.getMeters()).isEmpty();
+            assertThat(other.getMeters()).isEmpty();
+        });
+    }
+
+    @ParameterizedTest(name = "composite: {0}")
+    @ValueSource(booleans = {false, true})
+    @DisplayName("a meter with which the application has replaced one of these meters stays when the context is closed")
+    void replacementStays(boolean composite) {
+        SimpleMeterRegistry part = new SimpleMeterRegistry();
+        SimpleMeterRegistry sibling = new SimpleMeterRegistry();
+        CompositeMeterRegistry parent = new CompositeMeterRegistry(Clock.SYSTEM, List.of(part, sibling));
+        Meter[] replacement = new Meter[1];
+        sharing(composite ? parent : part).run(context -> {
+            assertThat(part.getMeters()).hasSize(24);
+            Gauge original = part.get("marz.source.pending").tag("transport", "http").gauge();
+            part.remove(original);
+            replacement[0] = applicationMeter(part, "gauge");
+            assertThat(replacement[0]).isNotSameAs(original);
+        });
+        assertOnly(part, replacement[0]);
+        assertThat(pending(part, "http")).isEqualTo(42);
+        assertThat(sibling.getMeters()).isEmpty();
+        // Removing this one would remove the replacement too.
+        assertThat(parent.getMeters()).hasSize(composite ? 1 : 0);
+    }
+
+    @Test
+    @DisplayName("a replacement in the composite registry itself stays, also in its parts")
+    void replacementInCompositeStays() {
+        SimpleMeterRegistry part = new SimpleMeterRegistry();
+        CompositeMeterRegistry parent = new CompositeMeterRegistry(Clock.SYSTEM, List.of(part));
+        Meter[] replacement = new Meter[1];
+        sharing(parent).run(context -> {
+            parent.remove(parent.get("marz.source.pending").tag("transport", "http").gauge());
+            replacement[0] = applicationMeter(parent, "gauge");
+        });
+        assertOnly(parent, replacement[0]);
+        assertThat(part.getMeters()).hasSize(1);
+        assertThat(pending(part, "http")).isEqualTo(42);
+    }
+
+    @Test
+    @DisplayName("a registry that joins the composite later, or lost a meter, has none of the meters after the context is closed")
+    void partsThatChange() {
+        SimpleMeterRegistry part = new SimpleMeterRegistry();
+        SimpleMeterRegistry later = new SimpleMeterRegistry();
+        CompositeMeterRegistry parent = new CompositeMeterRegistry(Clock.SYSTEM, List.of(part));
+        sharing(parent).run(context -> {
+            parent.add(later);
+            assertThat(later.getMeters()).hasSize(24);
+            part.remove(part.get("marz.source.pending").tag("transport", "http").gauge());
+        });
+        assertThat(parent.getMeters()).isEmpty();
+        assertThat(part.getMeters()).isEmpty();
+        assertThat(later.getMeters()).isEmpty();
+
+        SimpleMeterRegistry foreign = new SimpleMeterRegistry();
+        Meter own = applicationMeter(foreign, "gauge");
+        sharing(parent).run(context -> parent.add(foreign));
+        assertOnly(foreign, own);
+    }
+
+    @Test
+    @DisplayName("if a composite registry with a filter fails, its parts keep no meter")
+    void failingCompositeWithFilter() {
+        SimpleMeterRegistry part = new SimpleMeterRegistry();
+        CompositeMeterRegistry parent = new CompositeMeterRegistry(Clock.SYSTEM, List.of(part));
+        parent.config().meterFilter(filter("prefix"));
+        AtomicInteger added = new AtomicInteger();
+        parent.config().onMeterAdded(meter -> { if (added.incrementAndGet() == 4) throw new IllegalStateException("synthetic"); });
+        sharing(parent).run(context -> {
+            assertThat(context).hasNotFailed();
+            assertThat(parent.getMeters()).isEmpty();
+            assertThat(part.getMeters()).isEmpty();
+        });
     }
 
     @ParameterizedTest(name = "composite: {0}")
