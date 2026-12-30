@@ -22,6 +22,15 @@ public final class SourceUpdate extends HashSet<String> {
         changed.add(key);
     }
 
+    /** @return what the registry returned, as an update to which more keys can be added */
+    static SourceUpdate of(Set<String> failed, Collection<String> attempted) {
+        if (failed instanceof SourceUpdate update) return update;
+        SourceUpdate update = new SourceUpdate();
+        update.addAll(failed);
+        update.changed.addAll(changedKeys(failed, attempted));
+        return update;
+    }
+
     /**
      * @param failed    what {@link MarzRegistry#onSourceChange} returned
      * @param attempted the keys that were passed to it

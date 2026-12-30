@@ -143,7 +143,7 @@ MARZ automatically selects the best change detection strategy for your environme
     source = "file://config/marz.yml",      // Config source URI (default: platform://marz)
     defaultValue = "false",                 // Fallback when the source or key is missing
     min = "", max = "",                     // Permitted range of a numeric field (default: no limit)
-    type = MarzType.INFERRED,               // Type coercion (auto-detected from field)
+    type = MarzType.INFERRED,               // Auto-detected from field. Only RECORD has an effect, see below
     description = "Enable dark mode",        // Human-readable label for dashboard
     sensitive = false                       // Mask value in logs, events and platform reports
 )
@@ -200,7 +200,7 @@ The compiler does not show local and anonymous classes to annotation processors,
 
 ### Supported Types
 
-`boolean`, `String`, `int`, `long`, `double`, and JSON objects (deserialized via Jackson).
+`boolean`, `String`, `int`, `long`, `double`, JSON objects written as text (deserialized via Jackson), and [records](#records-several-settings-at-once) that take a map of the document.
 
 ### Permitted range
 
@@ -224,6 +224,51 @@ private volatile long cacheTtlMs;       // no upper bound
 - **Mistakes in the annotation stop the startup** with an `IllegalStateException`: a bound that is not a number of the field's type, `min` greater than `max`, a `defaultValue` that is not a number in the range, or a bound on a field that is not `int`, `long`, `double` or one of their wrappers.
 
 Bounds are strings so that every `long` can be written exactly. On a `double` field with a bound, `NaN` and infinite values are rejected as well. A field without `min` and `max` accepts the same values as before.
+
+### Records: several settings at once
+
+Two fields are always updated one after the other. If settings must agree, such as a lower and an upper limit, put them in a record and declare the field with `type = MarzType.RECORD`:
+
+```yaml
+bounds:
+  min: 1
+  max: 5
+```
+
+```java
+record Bounds(int min, int max) {
+    Bounds {
+        if (min > max) throw new IllegalArgumentException("min is greater than max");
+    }
+}
+
+@Marz(key = "bounds", type = MarzType.RECORD, source = "file://config/marz.yml",
+      defaultValue = "{\"min\": 1, \"max\": 5}")
+private volatile Bounds bounds;
+
+public boolean accepts(int value) {
+    Bounds current = bounds;            // read the field once per operation
+    return value >= current.min() && value <= current.max();
+}
+```
+
+A document either replaces the whole record, once, or does not change it. All values come from that one document. The record you have read never changes, so an operation that has started continues with the same values.
+
+| The document has... | What happens |
+|---------------------|--------------|
+| A valid value for every component | The field gets a new record, unless all values are the same as before. One `MarzEvent` with the key of the field follows. |
+| A component that is missing, `null`, a map or a list, has the wrong type, or is there more than once | The record stays as it is. A failure `MarzEvent` is published, the source counts it as one pending setting, and it is tried again. Other settings in the document are updated. |
+| Values for which the constructor throws an exception | The same. Use this to check values against each other. |
+| Nothing with this key | As for any [removed key](#default-values--removed-keys): the `defaultValue` if there is one, else the record stays. An empty map or `null` is not a removal, but an invalid record. |
+
+- **At startup**, a record that is missing or invalid is replaced by the `defaultValue`, else by the field initializer. Without either, the field is `null` until a document has a valid record, and your code has to expect that. A `defaultValue` that is not a complete, valid record stops the startup.
+- **Components** can be `String`, `boolean`, `int`, `long` and `double`, or their wrappers. All of them are required. Other entries in the map are ignored.
+- **Notation**: a YAML or JSON map, dotted keys such as `bounds.min=1` in a `.properties` file, or JSON text in one value: `bounds: '{"min": 1, "max": 5}'`. If a document has the same component in two of these forms, the record is rejected.
+- **Events and logs** name the record but have no values: `getOldValue()` and `getNewValue()` return `null`, or `***` if the record is masked. Read the field instead.
+- **Sensitive settings**: if a component is also bound to a `sensitive` field of its own, the record is masked in platform reports. If the record is `sensitive`, so are fields that are bound to its components.
+- The default of a record is never written to a file, and the platform cannot change a record.
+
+**From JSON text to a map:** a field with a record type and without `type = MarzType.RECORD` accepts only JSON text, as before. Add the type first: it accepts both forms, so you can change the document at any time afterwards. Jackson annotations on the record are not used any more, and the components are limited to the types above.
 
 ### Supported Config Sources
 
@@ -258,7 +303,7 @@ MARZ reads your config files and does not change them. To let it add missing key
 | **Non-singleton scope** (`prototype`, `request`, `session`) | App fails fast with an actionable message | `@Marz` is supported on **singleton** beans only in this release. Move the field to a singleton, or make the bean a singleton. Support for other scopes (via weak references, so short-lived instances aren't pinned) is planned for a future release. |
 | **Copying a value in a constructor or `@PostConstruct`** | The copy holds the field initializer and never changes | MARZ sets the first value *after* initialization callbacks. Read the field where you use it. A component that copied its settings at startup, such as a connection pool, needs its own code to reconfigure itself, for example in a `MarzEvent` listener. |
 | **Reading a field twice in one operation** | The value can change between the two reads | Copy it to a local variable at the start of the operation. To limit the value itself, declare a [permitted range](#permitted-range). |
-| **Related settings** | Fields are updated one at a time, so a request can see a new value next to an old one | Put settings that must agree in one JSON value bound to one field. |
+| **Related settings** | Fields are updated one at a time, so a request can see a new value next to an old one | Bind settings that must agree to one [record](#records-several-settings-at-once), and read that field once per operation. |
 | **Kubernetes `subPath` ConfigMap mounts** | The file never updates (a Kubernetes limitation, not MARZ) | Mount the ConfigMap as a **directory** (no `subPath`). See [Running on Kubernetes](#running-on-kubernetes). |
 
 ## Running on Kubernetes

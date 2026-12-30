@@ -1,9 +1,11 @@
 package com.mymarz.source;
 
 import com.mymarz.core.ConfigSource;
+import com.mymarz.core.DocumentSource;
 import com.mymarz.core.MarzRegistry;
 import com.mymarz.core.ObservedSource;
 import com.mymarz.core.Redaction;
+import com.mymarz.core.SourceDocument;
 import com.mymarz.core.SourceFailure;
 import com.mymarz.core.SourceStatus;
 import org.slf4j.Logger;
@@ -33,7 +35,7 @@ import java.util.regex.Pattern;
  *
  * @since 1.0.0
  */
-public class HttpConfigSource implements ConfigSource, ObservedSource {
+public class HttpConfigSource implements ConfigSource, DocumentSource, ObservedSource {
 
     private static final Logger log = LoggerFactory.getLogger(HttpConfigSource.class);
 
@@ -62,6 +64,10 @@ public class HttpConfigSource implements ConfigSource, ObservedSource {
     private volatile Map<String, String> cachedState = Map.of();
     /** Keys that failed to apply in the last batch. Another field may have accepted the same value. */
     private volatile Set<String> pendingKeys = Set.of();
+    /** The last valid document, also if some of its settings were rejected; null before the first one. */
+    private volatile SourceDocument document;
+    /** Whether the registry has not finished with {@link #document}. */
+    private volatile boolean unfinished;
     private volatile String lastEtag;
     private volatile int consecutiveFailures = 0;
     private volatile long nextRetryTime = 0;
@@ -108,6 +114,7 @@ public class HttpConfigSource implements ConfigSource, ObservedSource {
     }
 
     @Override public String resolve(String key) { return cachedState.get(key); }
+    @Override public SourceDocument document() { return document; }
     @Override public boolean isAvailable() { return !cachedState.isEmpty() || consecutiveFailures < MAX_CONSECUTIVE_FAILURES; }
     @Override public SourceStatus status() { return monitor.status(); }
     @Override public String sourceId() { return uri; }
@@ -173,19 +180,25 @@ public class HttpConfigSource implements ConfigSource, ObservedSource {
             }
 
             if (status == 200) {
-                Map<String, String> newState = parseBody(response.body());
+                SourceDocument newDocument = parseBody(response.body());
+                Map<String, String> newState = newDocument.settings();
                 check.valid();
                 Map<String, String> previousState = cachedState;
                 Map<String, String> changedKeys = FileConfigSource.diff(previousState, newState, pendingKeys);
+                // The structure can change without any setting, for example if a map is empty now.
+                boolean changed = !changedKeys.isEmpty() || unfinished || !newDocument.equals(document);
+                document = newDocument; // before the update, so that a bean that is created meanwhile can use it
                 Set<String> failed = Set.of();
                 check.applying(changedKeys.size());
-                if (!changedKeys.isEmpty()) {
+                if (changed) {
                     log.debug("HTTP poll detected {} changed key(s) from {}", changedKeys.size(), displayUri);
                     // KAN-98: per-key isolation; retain failed keys for retry.
                     // Until the registry has returned, any field may have changed: if it throws, all keys are tried again.
                     pendingKeys = Set.copyOf(changedKeys.keySet());
+                    unfinished = true;
                     lastEtag = null;
-                    failed = registry.onSourceChange(sourceId(), changedKeys);
+                    failed = registry.onSourceChange(sourceId(), changedKeys, document);
+                    unfinished = false;
                     cachedState = FileConfigSource.advanceCache(previousState, newState, failed);
                     pendingKeys = failed;
                 }
@@ -227,7 +240,7 @@ public class HttpConfigSource implements ConfigSource, ObservedSource {
         }
     }
 
-    private Map<String, String> parseBody(String body) {
+    private SourceDocument parseBody(String body) {
         // A pending key counts as a setting: one of its fields may have accepted the value.
         if (body.isBlank() && !(cachedState.isEmpty() && pendingKeys.isEmpty())) {
             throw new ConfigParseException("the response is blank (to remove every setting, return {})", true);
@@ -237,7 +250,7 @@ public class HttpConfigSource implements ConfigSource, ObservedSource {
         if (MARKUP.matcher(body).lookingAt()) {
             throw new ConfigParseException("the response is an HTML or XML page");
         }
-        return Map.copyOf(parser.parseStrict(body, uri));
+        return parser.parseDocument(body, uri);
     }
 
     private static SourceFailure reasonOf(Exception e) {
@@ -279,7 +292,8 @@ public class HttpConfigSource implements ConfigSource, ObservedSource {
         try {
             HttpResponse<String> response = reader.send(HttpRequest.newBuilder().uri(endpoint).GET());
             if (response.statusCode() == 200) {
-                cachedState = parseBody(response.body());
+                document = parseBody(response.body());
+                cachedState = document.settings();
                 lastEtag = etagOf(response);
                 check.valid();
             } else {

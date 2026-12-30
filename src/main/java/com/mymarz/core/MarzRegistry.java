@@ -2,6 +2,7 @@ package com.mymarz.core;
 
 import com.mymarz.source.ConfigFileWriter;
 import com.mymarz.type.MarzRangeException;
+import com.mymarz.type.MarzTypeException;
 import com.mymarz.type.TypeCoercer;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -26,6 +27,7 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.function.Predicate;
 import java.util.stream.Collectors;
+import java.util.stream.Stream;
 
 /**
  * Central registry for all {@code @Marz} field bindings.
@@ -68,6 +70,9 @@ public class MarzRegistry {
     // ═══════════════════════════════════════════════════════════════════
     private final Map<String, Registrations> keyToBindings = new ConcurrentHashMap<>();
 
+    /** The registrations whose field takes several settings at once. They are in the index too, under their own key. */
+    private final List<Registration> records = new CopyOnWriteArrayList<>();
+
     /**
      * Held while registrations are added or removed. Never wait for {@link Registration#lock} while
      * holding it: that one can be held by application code, for example an {@code equals} method.
@@ -99,17 +104,73 @@ public class MarzRegistry {
      * @param binding the field binding (bean + AtomicReference + metadata)
      */
     public void register(String key, FieldBinding binding) {
+        register(key, new Registration(binding));
+    }
+
+    /**
+     * Register a field that takes several settings at once.
+     *
+     * @param values what the components of the current record hold, or null if there is no record
+     */
+    void registerRecord(FieldBinding binding, RecordBinding record, List<Object> values) {
+        register(binding.key(), new Registration(binding, record, values));
+    }
+
+    private void register(String key, Registration registration) {
+        FieldBinding binding = registration.binding;
         synchronized (registrationLock) {
             keyToBindings.compute(key, (k, existing) -> {
                 Registrations registrations = existing != null ? existing : new Registrations();
-                registrations.add(new Registration(binding));
+                registrations.add(registration);
                 return registrations;
             });
+            if (registration.record != null) {
+                records.add(registration);
+                // A value that waits to be written to a file can have become sensitive.
+                registration.keys.forEach(this::renewVersion);
+            }
+            shareSensitivity(registration);
         }
 
         // Never log the value here: a field registered later can make this setting sensitive.
         log.info("Registered @Marz field: {}.{} key='{}'",
                 binding.beanClassName(), binding.fieldName(), key);
+    }
+
+    /**
+     * Mask every field that shares a sensitive setting with the new one. A field with several settings is masked if
+     * one of them is sensitive, which does not make its other settings sensitive for fields of their own.
+     */
+    private void shareSensitivity(Registration added) {
+        if (added.binding.sensitive()) markSensitive(added.binding.sourceId(), added.binding.key());
+        for (String key : added.keys) {
+            if (holders(added.binding.sourceId(), key).anyMatch(r -> r.sensitiveKeys.contains(key))) {
+                markSensitive(added.binding.sourceId(), key);
+            }
+        }
+    }
+
+    private void markSensitive(String sourceId, String key) {
+        for (Registration holder : holders(sourceId, key).toList()) {
+            if (!holder.sensitiveKeys.add(key)) continue;
+            String ownKey = holder.binding.key();
+            holders(sourceId, ownKey).filter(r -> r.binding.key().equals(ownKey)).forEach(r -> r.state.masked = true);
+            renewVersion(ownKey);
+            if (key.equals(ownKey)) holder.keys.forEach(part -> markSensitive(sourceId, part));
+        }
+    }
+
+    /** The registrations that contain the value of a setting, on its own or together with others. */
+    private Stream<Registration> holders(String sourceId, String key) {
+        Registrations own = keyToBindings.get(key);
+        return Stream.concat(own != null ? own.entries.stream() : Stream.empty(),
+                        records.stream().filter(r -> r.keys.contains(key) && !r.binding.key().equals(key)))
+                .filter(r -> r.binding.sourceId().equals(sourceId));
+    }
+
+    private void renewVersion(String key) {
+        Registrations registrations = keyToBindings.get(key);
+        if (registrations != null) registrations.version = new Object();
     }
 
     // ═══════════════════════════════════════════════════════════════════
@@ -156,12 +217,106 @@ public class MarzRegistry {
             // key in a document is used by a @Marz field.
             Registrations all = keyToBindings.get(key);
             if (all == null) return;
-            List<Registration> recipients = all.entries.stream().filter(r -> owned.test(r.binding)).toList();
+            List<Registration> recipients = all.entries.stream()
+                    .filter(r -> r.record == null && owned.test(r.binding)).toList();
             Outcome outcome = dispatch(sourceId, key, newRawValue, recipients);
             if (outcome.failure() != null) update.add(key);
             if (outcome.changed()) update.addChanged(key);
         });
         return update;
+    }
+
+    /**
+     * Process a new document of a config source. In addition to {@link #onSourceChange(String, Map)}, this updates the
+     * fields that take several settings at once. Each of them is compared with the whole document, not only with the
+     * changed keys, because the document does not have to change all settings of a field.
+     *
+     * <p>If such a field cannot take the document, its own key is returned as a failed one, even if the document has
+     * no setting with that key.</p>
+     *
+     * @param sourceId    as for {@link #onSourceChange(String, Map)}
+     * @param changedKeys as for {@link #onSourceChange(String, Map)}; can be empty
+     * @param document    the document, also with those settings that some field has rejected before
+     * @return the keys that failed to apply to at least one binding
+     * @since 0.1.3
+     */
+    public Set<String> onSourceChange(String sourceId, Map<String, String> changedKeys, SourceDocument document) {
+        Set<String> failed = onSourceChange(sourceId, changedKeys);
+        SourceUpdate update = SourceUpdate.of(failed, changedKeys.keySet());
+        String id = SourceIds.canonical(sourceId);
+        for (Registration registration : records) {
+            if (registration.binding.sourceId().equals(id)) updateRecord(registration, document, update);
+        }
+        return update;
+    }
+
+    /**
+     * Update one field that takes several settings at once, if it is still registered.
+     *
+     * @param document a document that was accepted while the field was being registered
+     */
+    void updateRecord(FieldBinding binding, SourceDocument document) {
+        records.stream().filter(r -> r.binding == binding)
+                .forEach(r -> updateRecord(r, document, new SourceUpdate()));
+    }
+
+    private void updateRecord(Registration registration, SourceDocument document, SourceUpdate update) {
+        FieldBinding binding = registration.binding;
+        try {
+            if (applyRecord(registration, document)) update.addChanged(binding.key());
+            registration.failing = false;
+        } catch (ApplyException e) {
+            if (registration.state.retired) return;
+            update.add(binding.key());
+            String reason = e.reason == ApplyFailure.WRITE_FAILED ? Redaction.cause(e) : e.getCause().getMessage();
+            if (registration.failing) {
+                log.debug("MARZ: record '{}' still failing on {}.{}: {}", binding.key(), binding.beanClassName(), binding.fieldName(), reason);
+            } else {
+                registration.failing = true;
+                log.error("MARZ: could not apply record '{}' from {} to {}.{}: {} ({}). The field keeps its current value.",
+                        binding.key(), Redaction.uri(binding.sourceId()), binding.beanClassName(), binding.fieldName(), e.reason, reason);
+            }
+            publish(binding, MarzEvent.failure(binding.bean(), binding.key(), null, binding.sourceId(),
+                    registration.state.masked, e.getCause()));
+        }
+    }
+
+    /**
+     * Replace the record of a field if the document has other values for it. They are compared one by one, so an
+     * {@code equals} method of the record is not needed. As in {@link #applyToBinding}, no lock is held while code of
+     * the application runs, and a registration that is removed meanwhile is skipped.
+     *
+     * @return whether the field changed
+     */
+    private boolean applyRecord(Registration registration, SourceDocument document) throws ApplyException {
+        FieldBinding binding = registration.binding;
+        List<Object> values;
+        Object created;
+        try {
+            values = registration.record.read(document);
+            if (values == null) { // removed: as for other fields, use the default if there is one
+                if (binding.defaultValue() == null || binding.defaultValue().isEmpty()) return false;
+                values = registration.record.decode(binding.defaultValue());
+            }
+            if (values.equals(registration.values)) return false;
+            created = registration.record.create(values);
+        } catch (MarzTypeException e) {
+            throw new ApplyException(ApplyFailure.TYPE_MISMATCH, e);
+        }
+        synchronized (registration.lock) {
+            if (registration.state.retired || values.equals(registration.values)) return false;
+            try {
+                binding.field().set(binding.bean(), created);
+            } catch (Exception e) {
+                throw new ApplyException(ApplyFailure.WRITE_FAILED, e);
+            }
+            binding.ref().set(created);
+            registration.values = values;
+        }
+        // Without values: which of them are sensitive can differ, and the field has them all.
+        log.info("MARZ: {}.{} changed [{}]", binding.beanClassName(), binding.fieldName(), binding.key());
+        publish(binding, new MarzEvent(binding.bean(), binding.key(), null, null, binding.sourceId(), registration.state.masked));
+        return true;
     }
 
     /**
@@ -240,7 +395,7 @@ public class MarzRegistry {
                                Predicate<FieldBinding> mayChange) {
             this.key = key;
             this.value = value;
-            this.recipients = registrations.stream().filter(r -> mayChange.test(r.binding)).toList();
+            this.recipients = registrations.stream().filter(r -> r.record == null && mayChange.test(r.binding)).toList();
             this.bound = registrations.stream().map(r -> r.state).toList();
             this.targets = recipients.stream().map(r -> r.state).toList();
         }
@@ -297,7 +452,10 @@ public class MarzRegistry {
      * @return the bindings of {@code key} that {@link #onPlatformChange} would change
      */
     public List<FieldBinding> getPlatformTargets(String key, boolean overrideLocalSources) {
-        return getBindings(key).stream().filter(platformMayChange(overrideLocalSources)).toList();
+        Registrations registrations = keyToBindings.get(key);
+        if (registrations == null) return List.of();
+        return registrations.entries.stream().filter(r -> r.record == null).map(r -> r.binding)
+                .filter(platformMayChange(overrideLocalSources)).toList();
     }
 
     private static Predicate<FieldBinding> platformMayChange(boolean overrideLocalSources) {
@@ -464,8 +622,25 @@ public class MarzRegistry {
         /** Shared by all registrations that write through the same reference. */
         private final Object lock;
         private final RegistrationState state;
+        /** Null if the field takes a single setting. */
+        private final RecordBinding record;
+        /** The settings whose values the field contains. */
+        private final Set<String> keys;
+        /** Those that are sensitive. Only grows, so it outlives the field that declared one. */
+        private final Set<String> sensitiveKeys = ConcurrentHashMap.newKeySet();
+        /** The values from which the current record was created, or null. Written under the lock. */
+        private volatile List<Object> values;
+        /** Whether the last document was rejected. For the log only. */
+        private volatile boolean failing;
 
         Registration(FieldBinding binding) {
+            this(binding, null, null);
+        }
+
+        Registration(FieldBinding binding, RecordBinding record, List<Object> values) {
+            this.record = record;
+            this.keys = record != null ? Set.copyOf(record.keys()) : Set.of(binding.key());
+            this.values = values;
             this.binding = binding;
             this.state = new RegistrationState(binding.sourceId(), binding.sensitive());
             this.lock = binding.ref() != null ? binding.ref() : this;
@@ -582,13 +757,15 @@ public class MarzRegistry {
     /**
      * @param key the config key
      * @return the {@linkplain FieldBinding#sourceId() sources} in which this key is sensitive for its
-     *         current fields, also if the field that declared it has been removed (unmodifiable)
+     *         current fields, also if the field that declared it has been removed (unmodifiable). A field that
+     *         takes several settings counts for each of them.
      * @since 0.1.3
      */
     public Set<String> getSensitiveSources(String key) {
         Registrations registrations = keyToBindings.get(key);
-        if (registrations == null) return Set.of();
-        return registrations.entries.stream().filter(r -> r.state.masked)
+        Stream<Registration> own = registrations != null
+                ? registrations.entries.stream().filter(r -> r.state.masked) : Stream.empty();
+        return Stream.concat(own, records.stream().filter(r -> r.sensitiveKeys.contains(key)))
                 .map(r -> r.binding.sourceId()).collect(Collectors.toUnmodifiableSet());
     }
 
@@ -805,6 +982,7 @@ public class MarzRegistry {
                     return registrations.isEmpty() ? null : registrations;
                 });
             }
+            records.removeIf(r -> r.state.retired && which.test(r));
         }
         return removed[0];
     }

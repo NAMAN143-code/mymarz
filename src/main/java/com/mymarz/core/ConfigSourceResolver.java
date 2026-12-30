@@ -217,7 +217,7 @@ public class ConfigSourceResolver {
             long started = System.nanoTime();
             try (var is = resourceUrl.openStream()) {
                 String content = new String(is.readAllBytes(), StandardCharsets.UTF_8);
-                Map<String, String> parsed = parser.parseStrict(content, uri);
+                SourceDocument parsed = parser.parseDocument(content, uri);
                 return new StaticConfigSource(uri, parsed, SourceStatus.readOnce(SourceStatus.Transport.CLASSPATH,
                         Instant.now(), Duration.ofNanos(System.nanoTime() - started)));
             } catch (ConfigParseException e) {
@@ -261,18 +261,19 @@ public class ConfigSourceResolver {
      * Read-only config source for JAR-internal classpath resources.
      * Loads once at creation — no change detection (can't watch inside JARs).
      */
-    private static class StaticConfigSource implements ConfigSource, ObservedSource {
+    private static class StaticConfigSource implements ConfigSource, DocumentSource, ObservedSource {
         private final String uri;
-        private final Map<String, String> values;
+        private final SourceDocument document;
         private final SourceStatus status;
 
-        StaticConfigSource(String uri, Map<String, String> values, SourceStatus status) {
+        StaticConfigSource(String uri, SourceDocument document, SourceStatus status) {
             this.status = status;
             this.uri = uri;
-            this.values = Map.copyOf(values);
+            this.document = document;
         }
 
-        @Override public String resolve(String key) { return values.get(key); }
+        @Override public String resolve(String key) { return document.settings().get(key); }
+        @Override public SourceDocument document() { return document; }
         @Override public boolean isAvailable() { return true; }
         @Override public String sourceId() { return uri; }
         @Override public SourceStatus status() { return status; }

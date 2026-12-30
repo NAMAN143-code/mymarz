@@ -31,5 +31,13 @@ public enum MarzType {
     /**
      * JSON string deserialized to the field's declared type via Jackson.
      */
-    JSON
+    JSON,
+
+    /**
+     * A record that is created from several settings of one document, and replaced as a whole. Must be declared:
+     * {@link #INFERRED} never selects it. See {@link Marz#type()}.
+     *
+     * @since 0.1.3
+     */
+    RECORD
 }

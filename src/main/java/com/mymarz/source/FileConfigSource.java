@@ -1,9 +1,11 @@
 package com.mymarz.source;
 
 import com.mymarz.core.ConfigSource;
+import com.mymarz.core.DocumentSource;
 import com.mymarz.core.MarzRegistry;
 import com.mymarz.core.ObservedSource;
 import com.mymarz.core.Redaction;
+import com.mymarz.core.SourceDocument;
 import com.mymarz.core.SourceFailure;
 import com.mymarz.core.SourceIds;
 import com.mymarz.core.SourceStatus;
@@ -39,7 +41,7 @@ import java.util.zip.CRC32;
  *
  * @since 1.0.0
  */
-public class FileConfigSource implements ConfigSource, ObservedSource {
+public class FileConfigSource implements ConfigSource, DocumentSource, ObservedSource {
 
     private static final Logger log = LoggerFactory.getLogger(FileConfigSource.class);
 
@@ -66,6 +68,10 @@ public class FileConfigSource implements ConfigSource, ObservedSource {
     private volatile Map<String, String> cachedState = Map.of();
     /** Keys that failed to apply in the last batch. Another field may have accepted the same value. */
     private volatile Set<String> pendingKeys = Set.of();
+    /** The last valid document, also if some of its settings were rejected; null before the first one. */
+    private volatile SourceDocument document;
+    /** Whether the registry has not finished with {@link #document}. */
+    private volatile boolean unfinished;
     /** Checksum of the current content once it is fully accepted; 0 until then. */
     private volatile long lastKnownChecksum;
     /** The failure already reported at WARN, or null while the file loads cleanly. */
@@ -97,9 +103,10 @@ public class FileConfigSource implements ConfigSource, ObservedSource {
         SourceMonitor.Check check = monitor.begin();
         if (Files.exists(filePath)) {
             try {
-                Document document = load();
+                Loaded loaded = load();
+                this.document = loaded.document();
                 this.cachedState = document.settings();
-                this.lastKnownChecksum = document.checksum();
+                this.lastKnownChecksum = loaded.checksum();
                 check.valid();
             } catch (IOException | ConfigParseException e) {
                 reportLoadFailure(e);
@@ -126,6 +133,11 @@ public class FileConfigSource implements ConfigSource, ObservedSource {
     @Override
     public String resolve(String key) {
         return cachedState.get(key);
+    }
+
+    @Override
+    public SourceDocument document() {
+        return document;
     }
 
     @Override
@@ -386,9 +398,9 @@ public class FileConfigSource implements ConfigSource, ObservedSource {
                 Thread.sleep(10);
             }
 
-            Document document;
+            Loaded loaded;
             try {
-                document = load();
+                loaded = load();
             } catch (IOException | ConfigParseException e) {
                 // Keep the accepted settings, and leave lastKnownChecksum alone so
                 // that the safety-net poll tries again.
@@ -403,12 +415,15 @@ public class FileConfigSource implements ConfigSource, ObservedSource {
             }
 
             Map<String, String> previousState = cachedState;
-            Map<String, String> newState = document.settings();
+            Map<String, String> newState = loaded.document().settings();
             Map<String, String> changedKeys = diff(previousState, newState, pendingKeys);
+            // The structure can change without any setting, for example if a map is empty now.
+            boolean changed = !changedKeys.isEmpty() || unfinished || !loaded.document().equals(document);
+            document = loaded.document(); // before the update, so that a bean that is created meanwhile can use it
 
             Set<String> failed = Set.of();
             check.applying(changedKeys.size());
-            if (!changedKeys.isEmpty()) {
+            if (changed) {
                 log.debug("Detected {} changed key(s) in {}", changedKeys.size(), filePath);
 
                 // KAN-98: push FIRST, then advance the cache only for keys that
@@ -416,15 +431,17 @@ public class FileConfigSource implements ConfigSource, ObservedSource {
                 // cached value so the next detection cycle re-diffs and retries them.
                 // Until the registry has returned, any field may have changed: if it throws, all keys are tried again.
                 pendingKeys = Set.copyOf(changedKeys.keySet());
+                unfinished = true;
                 lastKnownChecksum = 0;
-                failed = registry.onSourceChange(sourceId(), changedKeys);
+                failed = registry.onSourceChange(sourceId(), changedKeys, document);
+                unfinished = false;
                 cachedState = advanceCache(previousState, newState, failed);
                 pendingKeys = failed;
             }
             check.applied(changedKeys.keySet(), failed);
 
             if (failed.isEmpty()) {
-                lastKnownChecksum = document.checksum();
+                lastKnownChecksum = loaded.checksum();
             } else {
                 // Forget the checksum so the safety-net poll sees a mismatch and
                 // re-triggers, retrying the failed keys until they apply cleanly or
@@ -522,10 +539,10 @@ public class FileConfigSource implements ConfigSource, ObservedSource {
     // HELPERS
     // ═══════════════════════════════════════════════════════════════════
 
-    /** A valid document: its settings and the checksum of the bytes they were read from. */
-    private record Document(Map<String, String> settings, long checksum) {}
+    /** A valid document and the checksum of the bytes it was read from. */
+    private record Loaded(SourceDocument document, long checksum) {}
 
-    private Document load() throws IOException {
+    private Loaded load() throws IOException {
         byte[] bytes = Files.readAllBytes(filePath);
         String content = StandardCharsets.UTF_8.newDecoder().decode(ByteBuffer.wrap(bytes)).toString();
         if (content.isBlank() && hasSettings()) {
@@ -533,7 +550,7 @@ public class FileConfigSource implements ConfigSource, ObservedSource {
             // likely to be half written than to mean "remove every setting".
             throw new ConfigParseException(BLANK_DOCUMENT, true);
         }
-        return new Document(Map.copyOf(parser.parseStrict(content, uri)), checksum(bytes));
+        return new Loaded(parser.parseDocument(content, uri), checksum(bytes));
     }
 
     /** A pending key counts as a setting: one of its fields may have accepted the value. */

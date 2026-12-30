@@ -119,6 +119,20 @@ public @interface Marz {
      * Explicit type hint for value coercion.
      * When {@link MarzType#INFERRED}, type is detected via reflection.
      *
+     * <p>With {@link MarzType#RECORD}, the field is a record, and each of its components takes the setting of the same
+     * name below {@link #key()}. The field changes only when a document has a valid value for every component and the
+     * constructor accepts them, and then once. The components can be {@code String}, {@code boolean}, {@code int},
+     * {@code long} and {@code double}, or their wrappers.</p>
+     *
+     * <pre>
+     * record Bounds(int min, int max) {}
+     *
+     * &#64;Marz(key = "bounds", type = MarzType.RECORD, defaultValue = "{\"min\": 1, \"max\": 5}")
+     * private volatile Bounds bounds;
+     * </pre>
+     *
+     * <p>JSON text is accepted too, in the document and as {@link #defaultValue()}. The other types have no effect.</p>
+     *
      * @return the type hint (default: INFERRED)
      */
     MarzType type() default MarzType.INFERRED;
