@@ -1,6 +1,7 @@
 package com.mymarz.core;
 
 import com.mymarz.annotation.Marz;
+import com.mymarz.annotation.MarzType;
 import com.mymarz.source.InsecureSourceException;
 import com.mymarz.type.MarzRangeException;
 import com.mymarz.type.MarzTypeException;
@@ -20,6 +21,7 @@ import org.springframework.util.ReflectionUtils;
 
 import java.lang.reflect.Field;
 import java.lang.reflect.Modifier;
+import java.util.List;
 import java.util.concurrent.atomic.AtomicReference;
 
 /**
@@ -243,6 +245,10 @@ public class MarzBeanPostProcessor implements DestructionAwareBeanPostProcessor,
             NumericRange range = resolveRange(bean, field, annotation);
 
             field.setAccessible(true);
+            if (annotation.type() == MarzType.RECORD) {
+                processRecord(bean, field, annotation);
+                return;
+            }
             ConfigSource source = resolveSource(annotation);
             InitialValue initial = resolveInitialValue(bean, field, annotation, source, range);
             Object initialValue = initial.value();
@@ -265,6 +271,63 @@ public class MarzBeanPostProcessor implements DestructionAwareBeanPostProcessor,
         } catch (Exception e) {
             log.error("Failed to process @Marz on {}.{}: {}",
                     bean.getClass().getSimpleName(), field.getName(), Redaction.cause(e));
+        }
+    }
+
+    /**
+     * Bind a field that takes several settings at once. It starts with the record of the source, else with its default,
+     * else with its initializer, which is null if there is none. So it never has a part of a record.
+     */
+    private void processRecord(Object bean, Field field, Marz annotation) throws ReflectiveOperationException {
+        String name = "@Marz field " + bean.getClass().getSimpleName() + "." + field.getName();
+        RecordBinding record;
+        List<Object> values = null;
+        Object value = null;
+        try {
+            record = new RecordBinding(annotation.key(), field.getType(), annotation.source(), typeCoercer);
+        } catch (IllegalArgumentException e) {
+            throw new IllegalStateException(name + " cannot have the type RECORD: " + e.getMessage() + ".", e);
+        }
+        boolean hasDefault = !annotation.defaultValue().isEmpty();
+        try {
+            if (hasDefault) {
+                values = record.decode(annotation.defaultValue());
+                value = record.create(values);
+            } else if (field.get(bean) != null) {
+                value = field.get(bean);
+                values = record.valuesOf(value);
+            }
+        } catch (MarzTypeException | MarzRangeException e) {
+            throw new IllegalStateException(name + (hasDefault ? " has a defaultValue" : " has an initializer")
+                    + " that is not a valid record: " + e.getMessage() + ".", e);
+        }
+
+        ConfigSource source = resolveSource(annotation);
+        if (source != null && !(source instanceof DocumentSource)) {
+            throw new IllegalStateException(name + " has the type RECORD, but its source cannot return a whole document.");
+        }
+        SourceDocument document = source != null ? ((DocumentSource) source).document() : null;
+        try {
+            List<Object> read = document != null ? record.read(document) : null;
+            if (read != null) {
+                value = record.create(read);
+                values = read;
+            }
+        } catch (MarzTypeException | MarzRangeException e) {
+            log.warn("The record '{}' in '{}' cannot be used: {}. {}", annotation.key(), Redaction.uri(annotation.source()), e.getMessage(),
+                    value != null ? "Using the default" : "The field is null until it can");
+        }
+        field.set(bean, value);
+
+        FieldBinding binding = new FieldBinding(bean, bean.getClass().getName(), field.getName(), field, new AtomicReference<>(value),
+                field.getType(), annotation.key(), annotation.source(), annotation.sensitive(), annotation.defaultValue(),
+                source != null ? source.sourceId() : annotation.source());
+        registry.registerRecord(binding, record, values);
+
+        // The source may have reported a new document before the field was registered.
+        while (source != null && ((DocumentSource) source).document() != document) {
+            document = ((DocumentSource) source).document();
+            registry.updateRecord(binding, document);
         }
     }
 

@@ -5,6 +5,8 @@ import com.mymarz.core.MarzBeanPostProcessor;
 import com.mymarz.core.MarzRegistry;
 import com.mymarz.core.SelfRegistrar;
 import com.mymarz.core.SourceStrategyResolver;
+import com.mymarz.observability.SourceHealthIndicator;
+import com.mymarz.observability.SourceMetrics;
 import com.mymarz.platform.PlatformAgent;
 import com.mymarz.platform.PlatformHealthIndicator;
 import com.mymarz.platform.PlatformMessageHandler;
@@ -12,6 +14,7 @@ import com.mymarz.platform.ConfigUpdateHandler;
 import com.mymarz.platform.RegistrationHandler;
 import com.mymarz.source.ConfigFormatParser;
 import com.mymarz.type.TypeCoercer;
+import io.micrometer.core.instrument.MeterRegistry;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.ObjectProvider;
@@ -24,7 +27,10 @@ import org.springframework.context.ApplicationEventPublisher;
 import org.springframework.context.SmartLifecycle;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
+import org.springframework.context.annotation.Lazy;
 import org.springframework.core.env.Environment;
+
+import java.util.List;
 
 /**
  * Creates the MARZ beans of an application, unless {@code marz.enabled} is {@code false}. An application can
@@ -88,6 +94,44 @@ public class MarzAutoConfiguration {
             @Override public boolean isRunning() { return running; }
             @Override public int getPhase() { return Integer.MAX_VALUE - 1; }
         };
+    }
+
+    // ═══════════════════════════════════════════════════════════════════
+    // HEALTH AND METRICS OF THE SOURCES
+    // Each in its own class, for the reason given at PlatformHealthConfiguration
+    // ═══════════════════════════════════════════════════════════════════
+
+    /** Not enabled by default, because it adds an entry to the health of the application. */
+    @Configuration(proxyBeanMethods = false)
+    @ConditionalOnClass(name = "org.springframework.boot.actuate.health.HealthIndicator")
+    @ConditionalOnProperty(prefix = "marz.health", name = "enabled", havingValue = "true")
+    static class SourceHealthConfiguration {
+
+        @Bean
+        @ConditionalOnMissingBean
+        SourceHealthIndicator marzSourcesHealthIndicator(ConfigSourceResolver sourceResolver) {
+            return new SourceHealthIndicator(sourceResolver);
+        }
+    }
+
+    @Configuration(proxyBeanMethods = false)
+    @ConditionalOnClass(name = "io.micrometer.core.instrument.MeterRegistry")
+    @ConditionalOnProperty(prefix = "marz.metrics", name = "enabled", havingValue = "true", matchIfMissing = true)
+    static class SourceMetricsConfiguration {
+
+        /**
+         * Uses the primary registry, which forwards to the others if Actuator created it. Without a primary one,
+         * uses all of them. Nothing refers to this bean, so it must not be lazy.
+         */
+        @Bean
+        @Lazy(false)
+        @ConditionalOnMissingBean
+        SourceMetrics marzSourceMetrics(ConfigSourceResolver sourceResolver, ObjectProvider<MeterRegistry> registries) {
+            return new SourceMetrics(sourceResolver, () -> {
+                MeterRegistry registry = registries.getIfUnique();
+                return registry != null ? List.of(registry) : registries.orderedStream().toList();
+            });
+        }
     }
 
     // ═══════════════════════════════════════════════════════════════════

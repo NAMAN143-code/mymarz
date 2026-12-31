@@ -91,7 +91,10 @@ public class MarzEvent extends ApplicationEvent {
     /** @return the previous value, or {@code ***} when the setting is sensitive */
     public Object getOldValue() { return sensitive ? MASKED : oldValue; }
 
-    /** @return the new value, or {@code ***} when the setting is sensitive */
+    /**
+     * @return the new value, {@code ***} when the setting is sensitive, or null when the field is a record that takes
+     *         several settings. The event is published after the update, so read the field instead.
+     */
     public Object getNewValue() { return sensitive ? MASKED : newValue; }
 
     /** @return the previous value even when it is sensitive. Never log the result. */
@@ -116,6 +119,9 @@ public class MarzEvent extends ApplicationEvent {
             String attempted = sensitive ? MASKED : String.valueOf(newValue);
             return "MarzEvent{FAILED key='" + key + "', attemptedValue=" + attempted
                     + ", source='" + configSource + "', error=" + failure.getMessage() + "}";
+        }
+        if (!sensitive && oldValue == null && newValue == null) {
+            return "MarzEvent{key='" + key + "', source='" + configSource + "'}"; // of a record
         }
         if (sensitive) {
             return "MarzEvent{key='" + key + "', oldValue=" + MASKED

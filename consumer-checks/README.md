@@ -7,7 +7,8 @@ cannot notice that the starter fails to start without one of them. These checks 
 ```bash
 mvn install                                            # in the repository root: build the JAR
 mvn -f consumer-checks/pom.xml verify                  # application without Actuator
-mvn -f consumer-checks/pom.xml verify -Pactuator       # the same application with Actuator
+mvn -f consumer-checks/pom.xml verify -Pmetrics        # with a Micrometer registry, but no Actuator
+mvn -f consumer-checks/pom.xml verify -Pactuator       # with Actuator, which includes Micrometer
 ```
 
 These runs use the Jackson version that the Spring Boot BOM manages. To run them as an application

@@ -143,7 +143,7 @@ MARZ automatically selects the best change detection strategy for your environme
     source = "file://config/marz.yml",      // Config source URI (default: platform://marz)
     defaultValue = "false",                 // Fallback when the source or key is missing
     min = "", max = "",                     // Permitted range of a numeric field (default: no limit)
-    type = MarzType.INFERRED,               // Type coercion (auto-detected from field)
+    type = MarzType.INFERRED,               // Auto-detected from field. Only RECORD has an effect, see below
     description = "Enable dark mode",        // Human-readable label for dashboard
     sensitive = false                       // Mask value in logs, events and platform reports
 )
@@ -200,7 +200,7 @@ The compiler does not show local and anonymous classes to annotation processors,
 
 ### Supported Types
 
-`boolean`, `String`, `int`, `long`, `double`, and JSON objects (deserialized via Jackson).
+`boolean`, `String`, `int`, `long`, `double`, JSON objects written as text (deserialized via Jackson), and [records](#records-several-settings-at-once) that take a map of the document.
 
 ### Permitted range
 
@@ -224,6 +224,80 @@ private volatile long cacheTtlMs;       // no upper bound
 - **Mistakes in the annotation stop the startup** with an `IllegalStateException`: a bound that is not a number of the field's type, `min` greater than `max`, a `defaultValue` that is not a number in the range, or a bound on a field that is not `int`, `long`, `double` or one of their wrappers.
 
 Bounds are strings so that every `long` can be written exactly. On a `double` field with a bound, `NaN` and infinite values are rejected as well. A field without `min` and `max` accepts the same values as before.
+
+### Records: several settings at once
+
+Two fields are always updated one after the other. If settings must agree, such as a lower and an upper limit, put them in a record and declare the field with `type = MarzType.RECORD`:
+
+```yaml
+bounds:
+  min: 1
+  max: 5
+```
+
+```java
+record Bounds(int min, int max) {
+    Bounds {
+        if (min > max) throw new IllegalArgumentException("min is greater than max");
+    }
+}
+
+@Marz(key = "bounds", type = MarzType.RECORD, source = "file://config/marz.yml",
+      defaultValue = "{\"min\": 1, \"max\": 5}")
+private volatile Bounds bounds;
+
+public boolean accepts(int value) {
+    Bounds current = bounds;            // read the field once per operation
+    return value >= current.min() && value <= current.max();
+}
+```
+
+A document either replaces the whole record, once, or does not change it. All values come from that one document. The record you have read never changes, so an operation that has started continues with the same values.
+
+| The document has... | What happens |
+|---------------------|--------------|
+| A valid value for every component | The field gets a new record, unless all values are the same as before. One `MarzEvent` with the key of the field follows. |
+| A component that is missing, `null`, a map or a list, has the wrong type, or is there more than once | The record stays as it is. A failure `MarzEvent` is published, the source counts it as one pending setting, and it is tried again. Other settings in the document are updated. |
+| Values for which the constructor throws an exception | The same. Use this to check values against each other. |
+| Nothing with this key | As for any [removed key](#default-values--removed-keys): the `defaultValue` if there is one, else the record stays. An empty map or `null` is not a removal, but an invalid record. |
+
+- **At startup**, a record that is missing or invalid is replaced by the `defaultValue`, else by the field initializer. Without either, the field is `null` until a document has a valid record, and your code has to expect that. A `defaultValue` or an initializer that is not a complete, valid record stops the startup.
+- **Components** can be `String`, `boolean`, `int`, `long` and `double`, or their wrappers. All of them are required. Other entries in the map are ignored.
+- **Notation**: a YAML or JSON map, dotted keys such as `bounds.min=1` in a `.properties` file, or JSON text in one value: `bounds: '{"min": 1, "max": 5}'`. If a document has the same component in two of these forms, the record is rejected.
+- **Events and logs** name the record but have no values: `getOldValue()` and `getNewValue()` return `null`, or `***` if the record is masked. Read the field instead.
+- **Sensitive settings**: if a component is also bound to a `sensitive` field of its own, the record is masked in platform reports. If the record is `sensitive`, so are fields that are bound to its components.
+- The default of a record is never written to a file, and the platform cannot change a record.
+
+**From JSON text to a map:** a field with a record type and without `type = MarzType.RECORD` accepts only JSON text, as before. Add the type first: it accepts both forms, so you can change the document at any time afterwards. Jackson annotations on the record are not used any more, and the components are limited to the types above.
+
+#### Settings without a common parent
+
+If the settings are in different places of a document, name the setting of each component. The document stays as it is:
+
+```yaml
+quota: {min: 1}
+burst: {max: 10}
+```
+
+```java
+record Limits(@Marz(key = "quota.min", min = "0") int min, @Marz(key = "burst.max") int max) {
+    Limits {
+        if (min > max) throw new IllegalArgumentException("min is greater than max");
+    }
+}
+
+@Marz(key = "limits", type = MarzType.RECORD, defaultValue = "{\"min\": 1, \"max\": 10}")
+private volatile Limits limits;
+```
+
+Everything above applies, with these differences:
+
+- The key of the field, here `limits`, is only the name of the record in events, logs and platform reports. It is not looked up in the document. In a `defaultValue`, use the names of the components.
+- **All settings have to be in the document.** If one or all of them are missing, the record stays as it is and counts as pending. The `defaultValue` is used at startup only.
+- `key`, `min`, `max` and `sensitive` of a component are used. A value outside the range is rejected like any other invalid value.
+- All settings come from the source of the field. A component that declares another `source`, or a `defaultValue` of its own, stops the startup.
+
+**From separate fields to a record:** replace the fields, such as `@Marz(key = "quota.min") volatile int min`, with one field as above, and read it once per operation. Fields that are bound to one of the settings elsewhere can stay, but are updated on their own. **To go back**, restore the separate fields. The document needs no change in either direction.
 
 ### Supported Config Sources
 
@@ -258,7 +332,7 @@ MARZ reads your config files and does not change them. To let it add missing key
 | **Non-singleton scope** (`prototype`, `request`, `session`) | App fails fast with an actionable message | `@Marz` is supported on **singleton** beans only in this release. Move the field to a singleton, or make the bean a singleton. Support for other scopes (via weak references, so short-lived instances aren't pinned) is planned for a future release. |
 | **Copying a value in a constructor or `@PostConstruct`** | The copy holds the field initializer and never changes | MARZ sets the first value *after* initialization callbacks. Read the field where you use it. A component that copied its settings at startup, such as a connection pool, needs its own code to reconfigure itself, for example in a `MarzEvent` listener. |
 | **Reading a field twice in one operation** | The value can change between the two reads | Copy it to a local variable at the start of the operation. To limit the value itself, declare a [permitted range](#permitted-range). |
-| **Related settings** | Fields are updated one at a time, so a request can see a new value next to an old one | Put settings that must agree in one JSON value bound to one field. |
+| **Related settings** | Fields are updated one at a time, so a request can see a new value next to an old one | Bind settings that must agree to one [record](#records-several-settings-at-once), and read that field once per operation. |
 | **Kubernetes `subPath` ConfigMap mounts** | The file never updates (a Kubernetes limitation, not MARZ) | Mount the ConfigMap as a **directory** (no `subPath`). See [Running on Kubernetes](#running-on-kubernetes). |
 
 ## Running on Kubernetes
@@ -303,6 +377,57 @@ A change event fires **after** the field holds the new value. If the value canno
 For `sensitive = true`, `getOldValue()` and `getNewValue()` return `***`. If several fields share a source and key, one sensitive field is enough to mask the setting for all of them, until the last of these fields is gone. A listener that needs the real value calls `getUnmaskedNewValue()`; do not log the result. Masking guards against accidents. Keep secrets in a secrets manager.
 
 Startup logs name each field and its key, never the value. HTTP source URLs are logged without user info, query and fragment, but the path is shown, so do not put a token there.
+
+## Source Health
+
+`isAvailable()` tells whether a source might be usable: whether a file is readable, or an HTTP source has settings or has not failed often. It stays `true` for a malformed file, and for an HTTP source that serves its last settings while every poll fails. To see whether the settings are up to date, inject `ConfigSourceResolver`:
+
+```java
+sourceResolver.getSourceStatuses().forEach((name, status) ->
+        log.info("{}: last valid {}, failing: {}", name, status.lastSuccess(), status.isFailing()));
+```
+
+| `SourceStatus` | Meaning |
+|----------------|---------|
+| `lastCheck` | When MARZ last read the source, with any result. An HTTP poll that is skipped because the source backs off is not a check. |
+| `lastSuccess` | When the source was last found valid: a valid document (which can be empty), an unchanged checksum, or a `304`. `null` if it never was. |
+| `lastChange` | When a check last changed a field while the application was running. Values loaded at startup do not count. |
+| `consecutiveFailures`, `failure` | How many checks have failed since the last success, startup included, and why the last one did: `NOT_FOUND`, `UNREADABLE`, `BLANK`, `INVALID`, `TOO_LARGE`, `TIMEOUT`, `HTTP_STATUS`, `CONNECTION` or `UNEXPECTED`. |
+| `pendingSettings` | How many settings were rejected by a field and will be tried again. The source itself is fine then. |
+| `totals` | Counts of checks and of applied, partly applied and rejected settings. |
+
+- **Names** such as `file-1` or `http-2` do not tell the location, which can be confidential. The log at startup does: `Config source http-2 is https://config-server/api/v1/config`. A name can differ at the next start.
+- A valid source does not mean that all fields of a setting agree. Use `MarzRegistry.getSettingStates()` for that.
+- Reading the status never reads the source, and does not wait for a check.
+- A file is checked when it changes and at every backup checksum, so `lastSuccess` of a healthy file can be up to 60s old.
+
+### Actuator and Micrometer (optional)
+
+```yaml
+marz:
+  health:
+    enabled: false      # Add marzSources to /actuator/health (default: false)
+  metrics:
+    enabled: true       # Publish marz.source.* meters if there is a MeterRegistry (default: true)
+```
+
+The starter does not add either library. Without them, these settings have no effect. Reading the health or the meters never checks a source, and does not delay an update.
+
+**Health** shows the status of each source by name. It is `UP`, or `DEGRADED` when the last check of a source failed or a setting is pending. It is never `DOWN`, because the application still has its last accepted settings. By default, Spring Boot leaves `DEGRADED` out of the overall status and answers with HTTP status 200, and the liveness and readiness groups do not contain `marzSources`. If you want a degraded source to count, set `management.endpoint.health.status.order`.
+
+**Metrics** need a `MeterRegistry` bean. Actuator creates one, or you declare your own. A registry gets all of these meters or none: if it, or a registry behind a composite one, already has a meter with one of these names, from your application or from another application context, it stays as it is, and the log says that the metrics are left out. Names that your meter filters produce are recognized too. When the context is closed, only the meters that MARZ created are removed, not one that has replaced them.
+
+| Meter | Unit | Tags |
+|-------|------|------|
+| `marz.source.checks` (count and time) | One check of one source, the load at startup included. The time is for reading it, not for updating fields. | `transport`, `outcome`: `valid`, `failed` |
+| `marz.source.updates` (counter) | One setting that a check tried to change while the application was running | `transport`, `outcome`: see below |
+| `marz.source.failing` (gauge) | Sources whose last check failed | `transport` |
+| `marz.source.pending` (gauge) | Settings that a field rejected, and that will be tried again | `transport` |
+| `marz.source.age` (gauge) | The longest time since a source was last found valid. `NaN` if none was yet: see `marz.source.failing` | `transport` |
+
+`transport` is `file`, `http` or `classpath`. The `outcome` of a setting is `applied` if a field changed and none rejected the value, `partial` if a field changed and another one rejected it, and `rejected` if no field changed and at least one rejected it. A pending setting counts as `rejected` each time it is tried again without effect. These are not counted: unchanged documents, keys that no field uses, values that all fields already have, polls that are skipped, and changes sent by the platform.
+
+A useful alert is `marz.source.failing` above 0 for several minutes. The health shows which source it is.
 
 ## Configuration
 
@@ -353,8 +478,13 @@ While connected, the agent sends the host name and IP address, the application n
 Every message is standard JSON:
 
 - `NaN` and the infinities, which JSON has no numbers for, are the strings `"NaN"`, `"Infinity"` and `"-Infinity"`. In `REGISTER`, `type` tells them from a text setting.
-- Arrays, lists and maps are JSON arrays and objects. The same rules apply to their elements.
+- Arrays, lists and maps are JSON arrays and objects. The same rules apply to their elements. A map key can be text, an integer or an enum constant.
+- A `char[]` is a string.
 - An object of another class is a string with the result of its `toString()`.
+
+A few values cannot be written this way: text with half of a surrogate pair, a map with other keys or with two keys that have the same text, more than 500 nested levels, or an object whose `toString()` fails. Such a value is left out, and every other setting is still sent. In `REGISTER`, the entry of the setting has `"unsupported": true` and no `currentValue`. In `HEARTBEAT`, the key is not in `values`, but in the list `"unsupported": ["key"]`. As with `agreement` below, a receiver must drop the last value it has. The field itself is not affected, and the value is sent again as soon as it can be written. The log names the key once, never the value. A `sensitive` setting is always sent as `***`, so this does not happen to it.
+
+A setting whose key contains half of a surrogate pair is in neither message, because the key cannot be sent, and a replacement could be the key of another setting. The log says so once. The setting itself works as usual.
 
 #### Settings whose fields disagree
 
@@ -397,7 +527,7 @@ When Spring destroys a bean, MARZ stops writing to its fields before the bean's 
 ## Requirements
 
 - Java 17+
-- Spring Boot 3.x (Actuator is optional)
+- Spring Boot 3.x (Actuator and Micrometer are optional)
 - Spring Framework 6.x
 - Jackson 2.x, see below
 

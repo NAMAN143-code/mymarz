@@ -17,6 +17,10 @@ import org.springframework.boot.context.properties.ConfigurationProperties;
  *     max-response-bytes: 1048576
  *     https-only: false
  *     allow-loopback-http: false
+ *   health:
+ *     enabled: false
+ *   metrics:
+ *     enabled: true
  *   platform:
  *     api-key: marz_sk_xxxxx
  *     endpoint: wss://api.mymarz.com/agent
@@ -58,6 +62,12 @@ public class MarzProperties {
     /** Limits for HTTP(S) config sources. */
     private Http http = new Http();
 
+    /** The health indicator for config sources. */
+    private Health health = new Health();
+
+    /** The metrics for config sources. */
+    private Metrics metrics = new Metrics();
+
     /** Platform connection configuration. */
     private Platform platform = new Platform();
 
@@ -97,6 +107,18 @@ public class MarzProperties {
 
     /** @param http limits for HTTP(S) config sources */
     public void setHttp(Http http) { this.http = http; }
+
+    /** @return the settings of the health indicator for config sources */
+    public Health getHealth() { return health; }
+
+    /** @param health the settings of the health indicator for config sources */
+    public void setHealth(Health health) { this.health = health; }
+
+    /** @return the settings of the metrics for config sources */
+    public Metrics getMetrics() { return metrics; }
+
+    /** @param metrics the settings of the metrics for config sources */
+    public void setMetrics(Metrics metrics) { this.metrics = metrics; }
 
     /** @return platform connection configuration */
     public Platform getPlatform() { return platform; }
@@ -158,6 +180,36 @@ public class MarzProperties {
         HttpSourceOptions toOptions() {
             return new HttpSourceOptions(maxResponseBytes, httpsOnly, allowLoopbackHttp);
         }
+    }
+
+    // ═══════════════════════════════════════════════════════════════════
+    // HEALTH AND METRICS
+    // ═══════════════════════════════════════════════════════════════════
+
+    /** The health indicator for config sources. Needs Actuator. */
+    public static class Health {
+
+        /** Whether to add {@code marzSources} to the health of the application. */
+        private boolean enabled = false;
+
+        /** @return whether the health indicator is enabled */
+        public boolean isEnabled() { return enabled; }
+
+        /** @param enabled {@code true} to add the health indicator */
+        public void setEnabled(boolean enabled) { this.enabled = enabled; }
+    }
+
+    /** The metrics for config sources. Need a Micrometer {@code MeterRegistry} bean. */
+    public static class Metrics {
+
+        /** Whether to publish the {@code marz.source.*} meters if there is a registry. */
+        private boolean enabled = true;
+
+        /** @return whether the metrics are enabled */
+        public boolean isEnabled() { return enabled; }
+
+        /** @param enabled {@code false} to publish no metrics */
+        public void setEnabled(boolean enabled) { this.enabled = enabled; }
     }
 
     // ═══════════════════════════════════════════════════════════════════

@@ -16,6 +16,10 @@
         <maven.compiler.release>17</maven.compiler.release>
         <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
         <expect.actuator>false</expect.actuator>
+        <expect.metrics>false</expect.metrics>
+        <!-- Tests that do not compile without the optional dependency. Its profile includes them. -->
+        <exclude.metrics>**/MetricsTest.java</exclude.metrics>
+        <exclude.health>**/HealthTest.java</exclude.health>
         <!-- What the BOM of this Spring Boot version manages. Change it together with spring-boot.version. -->
         <expect.jackson>2.17.2</expect.jackson>
         <readonly.source/>
@@ -45,6 +49,12 @@
                 <groupId>org.apache.maven.plugins</groupId>
                 <artifactId>maven-compiler-plugin</artifactId>
                 <version>3.13.0</version>
+                <configuration>
+                    <testExcludes>
+                        <testExclude>${exclude.metrics}</testExclude>
+                        <testExclude>${exclude.health}</testExclude>
+                    </testExcludes>
+                </configuration>
             </plugin>
             <plugin>
                 <groupId>org.apache.maven.plugins</groupId>
@@ -53,6 +63,7 @@
                 <configuration>
                     <systemPropertyVariables>
                         <expect.actuator>${expect.actuator}</expect.actuator>
+                        <expect.metrics>${expect.metrics}</expect.metrics>
                         <expect.jackson>${expect.jackson}</expect.jackson>
                         <readonly.source>${readonly.source}</readonly.source>
                         <readonly.mount>${readonly.mount}</readonly.mount>
@@ -109,10 +120,27 @@
                 </dependencies>
             </dependencyManagement>
         </profile>
+        <!-- Micrometer without Actuator -->
+        <profile>
+            <id>metrics</id>
+            <properties>
+                <expect.metrics>true</expect.metrics>
+                <exclude.metrics>none</exclude.metrics>
+            </properties>
+            <dependencies>
+                <dependency>
+                    <groupId>io.micrometer</groupId>
+                    <artifactId>micrometer-core</artifactId>
+                </dependency>
+            </dependencies>
+        </profile>
         <profile>
             <id>actuator</id>
             <properties>
                 <expect.actuator>true</expect.actuator>
+                <expect.metrics>true</expect.metrics>
+                <exclude.metrics>none</exclude.metrics>
+                <exclude.health>none</exclude.health>
             </properties>
             <dependencies>
                 <dependency>

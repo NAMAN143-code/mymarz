@@ -4,7 +4,6 @@ import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
-import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
 import javax.annotation.processing.AbstractProcessor;
@@ -47,7 +46,7 @@ class MarzFieldProcessorTest {
             Remove 'final': MARZ changes the value while the application runs.""";
     private static final String OWNER = """
             @Marz field Settings.field must be declared in a class.
-            Fields of records and interfaces are always final.""";
+            Fields of interfaces are always final.""";
 
     @TempDir
     Path output;
@@ -97,13 +96,12 @@ class MarzFieldProcessorTest {
         assertThat(errors(settings("private static final"))).containsExactly(VOLATILE, STATIC, FINAL);
     }
 
-    @ParameterizedTest
-    @CsvSource(delimiter = '|', value = {
-            "record Settings(@com.mymarz.annotation.Marz(key = \"k\") boolean field) {}",
-            "interface Settings { @com.mymarz.annotation.Marz(key = \"k\") boolean field = true; }"})
-    @DisplayName("a record or an interface cannot hold a @Marz field")
-    void unsupportedOwner(String source) {
-        assertThat(errors(source)).containsExactly(OWNER);
+    @Test
+    @DisplayName("an interface cannot hold a @Marz field, but the component of a record can name its setting")
+    void owners() {
+        assertThat(compile("record Settings(@com.mymarz.annotation.Marz(key = \"k\") boolean field) {}")).isEmpty();
+        assertThat(errors("record Settings() { @com.mymarz.annotation.Marz(key = \"k\") static boolean field = true; }")).containsExactly(VOLATILE, STATIC);
+        assertThat(errors("interface Settings { @com.mymarz.annotation.Marz(key = \"k\") boolean field = true; }")).containsExactly(OWNER);
     }
 
     @Test

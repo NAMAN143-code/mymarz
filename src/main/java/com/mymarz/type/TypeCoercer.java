@@ -133,6 +133,7 @@ public class TypeCoercer {
             case LONG -> Long.parseLong(rawValue.trim());
             case DOUBLE -> Double.parseDouble(rawValue.trim());
             case JSON -> objectMapper.readValue(rawValue, field.getType());
+            case RECORD -> throw new IllegalArgumentException("a record needs a whole document");
             case INFERRED -> rawValue; // Fallback — should not reach here
         };
     }

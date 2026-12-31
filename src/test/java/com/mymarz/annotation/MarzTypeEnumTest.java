@@ -27,13 +27,14 @@ class MarzTypeEnumTest {
                         MarzType.INTEGER,
                         MarzType.LONG,
                         MarzType.DOUBLE,
-                        MarzType.JSON);
+                        MarzType.JSON,
+                        MarzType.RECORD);
     }
 
     @Test
-    @DisplayName("enum has exactly 7 values")
+    @DisplayName("enum has exactly 8 values")
     void enumSize() {
-        assertThat(MarzType.values()).hasSize(7);
+        assertThat(MarzType.values()).hasSize(8);
     }
 
     @ParameterizedTest

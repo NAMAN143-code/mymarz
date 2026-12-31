@@ -27,6 +27,7 @@ import java.net.ServerSocket;
 import java.net.Socket;
 import java.nio.charset.Charset;
 import java.nio.charset.StandardCharsets;
+import java.time.Clock;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
@@ -155,7 +156,7 @@ class HttpLimitsTest {
 
     private HttpConfigSource open(int maxBytes, Duration timeout) {
         return new HttpConfigSource(uri, new ConfigFormatParser(), registry, 1,
-                new HttpSourceOptions(maxBytes, false, false), timeout);
+                new HttpSourceOptions(maxBytes, false, false), timeout, Clock.systemUTC());
     }
 
     private void bind() throws Exception {
